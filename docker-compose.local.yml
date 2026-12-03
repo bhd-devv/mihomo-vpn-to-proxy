@@ -1,0 +1,7 @@
+# Local testing only: publish the dashboard on http://localhost:3000.
+#   docker network create coolify   # once, stands in for Coolify's network
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+services:
+  web:
+    ports:
+      - "127.0.0.1:3000:3000"

@@ -1,0 +1,366 @@
+"""Surfshark WireGuard: source parsing, server catalog and peer resolution.
+
+Ported from jrd-tg-farm (TF-17). A source is either a client private key registered in the
+Surfshark dashboard, or a full WireGuard `.conf` downloaded from it. Servers come from the
+public gluetun catalog, loaded once at startup.
+"""
+
+import asyncio
+import base64
+import json
+import logging
+import re
+import socket
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from ipaddress import (
+    IPv4Address,
+    IPv4Interface,
+    IPv4Network,
+    IPv6Address,
+    IPv6Interface,
+    IPv6Network,
+    ip_address,
+    ip_interface,
+    ip_network,
+)
+
+import httpx
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+from ..mihomo.config import valid_wireguard_key
+
+log = logging.getLogger(__name__)
+
+CATALOG_URL = (
+    "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/surfshark.json"
+)
+_CATALOG_TIMEOUT = 15.0
+_MAX_CATALOG_BYTES = 4 * 1024 * 1024
+_RESOLVE_TIMEOUT = 3.0
+_MAX_PROFILE_BYTES = 8192
+_HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.prod\.surfshark\.com")
+_INTERFACE_FIELDS = frozenset({"address", "dns", "mtu", "privatekey"})
+_PEER_FIELDS = frozenset(
+    {"allowedips", "endpoint", "persistentkeepalive", "presharedkey", "publickey"}
+)
+_FULL_IPV4 = IPv4Network("0.0.0.0/0")
+_FULL_IPV6 = IPv6Network("::/0")
+_PLACEHOLDER_KEYS = {"YOUR_PRIVATE_KEY", "<insert_your_private_key_here>", "<your_private_key>"}
+
+# Defaults Surfshark uses for keys registered via the dashboard (manual WireGuard setup).
+DEFAULT_PORT = 51820
+DEFAULT_ADDRESS = IPv4Interface("10.14.0.2/16")
+DEFAULT_DNS = (IPv4Address("162.252.172.57"), IPv4Address("149.154.159.92"))
+
+
+class SurfsharkError(ValueError):
+    pass
+
+
+# --------------------------------------------------------------------------- source
+
+
+@dataclass(frozen=True, slots=True)
+class SurfsharkSource:
+    """Everything needed to build tunnels, minus the server peer."""
+
+    private_key: str
+    port: int
+    address: IPv4Interface
+    dns: tuple[IPv4Address, ...]
+    mtu: int
+    keepalive: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "private_key": self.private_key,
+            "port": self.port,
+            "address": str(self.address),
+            "dns": [str(ip) for ip in self.dns],
+            "mtu": self.mtu,
+            "keepalive": self.keepalive,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "SurfsharkSource":
+        return cls(
+            private_key=str(data["private_key"]),
+            port=int(data["port"]),  # type: ignore[arg-type]
+            address=IPv4Interface(str(data["address"])),
+            dns=tuple(IPv4Address(str(ip)) for ip in data["dns"]),  # type: ignore[union-attr]
+            mtu=int(data["mtu"]),  # type: ignore[arg-type]
+            keepalive=int(data["keepalive"]),  # type: ignore[arg-type]
+        )
+
+    @property
+    def public_key(self) -> str:
+        return client_public_key(self.private_key)
+
+
+def client_public_key(private_key: str) -> str:
+    if not valid_wireguard_key(private_key):
+        raise SurfsharkError("Invalid WireGuard private key")
+    key = X25519PrivateKey.from_private_bytes(base64.b64decode(private_key))
+    return base64.b64encode(key.public_key().public_bytes_raw()).decode("ascii")
+
+
+def _clamp(private_key: str) -> str:
+    raw = bytearray(base64.b64decode(private_key))
+    raw[0] &= 248
+    raw[31] = (raw[31] & 127) | 64
+    return base64.b64encode(raw).decode("ascii")
+
+
+def normalize_hostname(value: str) -> str | None:
+    if not value.isascii():
+        return None
+    normalized = value.removesuffix(".").lower()
+    return normalized if _HOSTNAME.fullmatch(normalized) else None
+
+
+def _sections(profile: str) -> tuple[dict[str, str], dict[str, str]]:
+    sections: dict[str, dict[str, str]] = {}
+    supported = {"[interface]": _INTERFACE_FIELDS, "[peer]": _PEER_FIELDS}
+    current: str | None = None
+    for raw_line in profile.split("\n"):
+        line = raw_line.removesuffix("\r").partition("#")[0].strip(" \t")
+        if not line:
+            continue
+        if not line.isascii() or not line.replace("\t", " ").isprintable():
+            raise ValueError
+        if line.startswith("["):
+            current = line.lower()
+            if current not in supported or current in sections:
+                raise ValueError
+            sections[current] = {}
+            continue
+        name, separator, value = line.partition("=")
+        key = name.strip(" \t").lower()
+        value = value.strip(" \t")
+        if (
+            current is None
+            or not separator
+            or not value
+            or key not in supported[current]
+            or key in sections[current]
+        ):
+            raise ValueError
+        sections[current][key] = value
+    return sections["[interface]"], sections["[peer]"]
+
+
+def _number(value: str, minimum: int, maximum: int) -> int:
+    if not re.fullmatch(r"[0-9]{1,5}", value):
+        raise ValueError
+    parsed = int(value)
+    if not minimum <= parsed <= maximum:
+        raise ValueError
+    return parsed
+
+
+def _values(value: str) -> tuple[str, ...]:
+    return tuple(part.strip(" \t") for part in value.split(","))
+
+
+def _cidr(value: str) -> str:
+    _, separator, prefix = value.partition("/")
+    if not separator or not re.fullmatch(r"[0-9]{1,3}", prefix) or "%" in value:
+        raise ValueError
+    return value
+
+
+def _is_client_unicast(ip: IPv4Address | IPv6Address) -> bool:
+    if ip.is_unspecified or ip.is_multicast or ip.is_loopback:
+        return False
+    if isinstance(ip, IPv4Address):
+        return not (ip.is_link_local or ip.is_reserved or ip.packed[0] == 0)
+    return ip.ipv4_mapped is None
+
+
+def _client_address(value: str) -> IPv4Interface:
+    ipv4: IPv4Interface | None = None
+    ipv6: IPv6Interface | None = None
+    for part in _values(value):
+        address = ip_interface(_cidr(part))
+        if not _is_client_unicast(address.ip):
+            raise ValueError
+        if isinstance(address, IPv4Interface) and ipv4 is None:
+            ipv4 = address
+        elif isinstance(address, IPv6Interface) and ipv6 is None:
+            ipv6 = address
+        else:
+            raise ValueError
+    if ipv4 is None:
+        raise ValueError
+    return ipv4
+
+
+def _dns_addresses(value: str) -> tuple[IPv4Address, ...]:
+    ips = tuple(ip_address(part) for part in _values(value))
+    if len(set(ips)) != len(ips) or any(not _is_client_unicast(ip) for ip in ips):
+        raise ValueError
+    ipv4 = tuple(ip for ip in ips if isinstance(ip, IPv4Address))
+    if not 1 <= len(ipv4) <= 3:
+        raise ValueError
+    return ipv4
+
+
+def _parse_profile(raw: str, private_key: str | None) -> SurfsharkSource:
+    if len(raw.encode("utf-8")) > _MAX_PROFILE_BYTES:
+        raise ValueError
+    interface, peer = _sections(raw)
+    if private_key is not None:
+        if interface.get("privatekey") in _PLACEHOLDER_KEYS or "privatekey" not in interface:
+            interface["privatekey"] = private_key
+        elif interface["privatekey"] != private_key:
+            raise SurfsharkError("Profile private key does not match the provided key")
+    routes = tuple(ip_network(_cidr(part)) for part in _values(peer["allowedips"]))
+    if not (
+        routes == (_FULL_IPV4,) or (len(routes) == 2 and set(routes) == {_FULL_IPV4, _FULL_IPV6})
+    ):
+        raise ValueError
+    if "presharedkey" in peer:
+        raise SurfsharkError("Profiles with a preshared key are not supported")
+    host, _, port = peer["endpoint"].partition(":")
+    if normalize_hostname(host) is None:
+        raise ValueError
+    key = interface["privatekey"]
+    if not valid_wireguard_key(key):
+        raise ValueError
+    keepalive = peer.get("persistentkeepalive", "25")
+    return SurfsharkSource(
+        private_key=key,
+        port=_number(port, 1, 65535),
+        address=_client_address(interface["address"]),
+        dns=_dns_addresses(interface["dns"]),
+        mtu=_number(interface.get("mtu", "1280"), 1280, 65535),
+        keepalive=0 if keepalive.lower() == "off" else _number(keepalive, 0, 65535),
+    )
+
+
+def parse_source(private_key: str | None, profile: str | None) -> SurfsharkSource:
+    """Build a source from a dashboard-registered key and/or a downloaded `.conf`."""
+    private_key = private_key.strip() if private_key else None
+    profile = profile.strip() if profile else None
+    if profile:
+        try:
+            source = _parse_profile(profile, private_key)
+        except SurfsharkError:
+            raise
+        except (ValueError, KeyError):
+            raise SurfsharkError("Invalid Surfshark WireGuard profile") from None
+    elif private_key:
+        if not valid_wireguard_key(private_key):
+            raise SurfsharkError("Invalid WireGuard private key")
+        source = SurfsharkSource(private_key, DEFAULT_PORT, DEFAULT_ADDRESS, DEFAULT_DNS, 1280, 25)
+    else:
+        raise SurfsharkError("Provide a WireGuard private key or a .conf profile")
+    return SurfsharkSource(
+        _clamp(source.private_key),
+        source.port,
+        source.address,
+        source.dns,
+        source.mtu,
+        source.keepalive,
+    )
+
+
+# --------------------------------------------------------------------------- catalog
+
+
+@dataclass(frozen=True, slots=True)
+class SurfsharkPeer:
+    hostname: str
+    country: str
+    city: str
+    public_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class SurfsharkSnapshot:
+    date: date
+    peers: tuple[SurfsharkPeer, ...]
+
+
+def parse_catalog(raw: bytes) -> SurfsharkSnapshot:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not isinstance(rows := payload.get("servers"), list):
+        raise ValueError("Invalid Surfshark catalog")
+    timestamp = payload.get("timestamp")
+    peers: dict[str, SurfsharkPeer] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("vpn") != "wireguard":
+            continue
+        host, country, city, key = (
+            row.get("hostname"),
+            row.get("country"),
+            row.get("city", ""),
+            row.get("wgpubkey"),
+        )
+        if not (isinstance(host, str) and isinstance(country, str) and isinstance(key, str)):
+            continue
+        normalized = normalize_hostname(host)
+        if (
+            normalized is None
+            or normalized in peers
+            or not country.strip()
+            or not valid_wireguard_key(key)
+        ):
+            continue
+        peers[normalized] = SurfsharkPeer(normalized, country.strip(), str(city or "").strip(), key)
+    if not peers:
+        raise ValueError("Surfshark catalog has no WireGuard servers")
+    snapshot_date = (
+        datetime.fromtimestamp(timestamp, UTC).date()
+        if isinstance(timestamp, int) and timestamp > 0
+        else datetime.now(UTC).date()
+    )
+    return SurfsharkSnapshot(snapshot_date, tuple(peers[h] for h in sorted(peers)))
+
+
+class SurfsharkCatalog:
+    def __init__(self) -> None:
+        self._snapshot: SurfsharkSnapshot | None = None
+
+    @property
+    def snapshot(self) -> SurfsharkSnapshot | None:
+        return self._snapshot
+
+    def require(self) -> SurfsharkSnapshot:
+        if self._snapshot is None:
+            raise SurfsharkError("Surfshark server catalog is unavailable, try again later")
+        return self._snapshot
+
+    async def load(self) -> None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=_CATALOG_TIMEOUT, follow_redirects=False, trust_env=False
+            ) as client:
+                response = await client.get(CATALOG_URL)
+            if response.status_code != 200 or len(response.content) > _MAX_CATALOG_BYTES:
+                raise ValueError(f"Unexpected catalog response {response.status_code}")
+            self._snapshot = parse_catalog(response.content)
+            log.info("Surfshark catalog loaded: %d servers", len(self._snapshot.peers))
+        except (httpx.HTTPError, ValueError, OSError) as error:
+            log.warning("Surfshark catalog unavailable: %s", error)
+
+
+async def resolve_peer(hostname: str) -> IPv4Address | None:
+    """Resolve a provider hostname to a public IPv4 (Mihomo WireGuard needs a literal IP)."""
+    normalized = normalize_hostname(hostname)
+    if normalized is None:
+        return None
+    try:
+        async with asyncio.timeout(_RESOLVE_TIMEOUT):
+            answers = await asyncio.get_running_loop().getaddrinfo(
+                normalized + ".", None, family=socket.AF_INET, type=socket.SOCK_DGRAM
+            )
+    except (OSError, TimeoutError):
+        return None
+    for family, _, _, _, sockaddr in answers:
+        if family == socket.AF_INET:
+            ip = IPv4Address(sockaddr[0])
+            if ip.is_global and not ip.is_multicast:
+                return ip
+    return None

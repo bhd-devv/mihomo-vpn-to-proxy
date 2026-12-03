@@ -1,0 +1,161 @@
+diff --git a/transport/socks5/socks5.go b/transport/socks5/socks5.go
+--- a/transport/socks5/socks5.go
++++ b/transport/socks5/socks5.go
+@@ -230,6 +230,9 @@ func ClientHandshake(rw io.ReadWriter, addr Addr, command Command, user *User) (A
+ 	if buf[0] != 5 {
+ 		return nil, errors.New("SOCKS version error")
+ 	}
++	if user != nil && buf[1] != 2 {
++		return nil, ErrAuth
++	}
+ 
+ 	if buf[1] == 2 {
+ 		if user == nil {
+@@ -250,7 +253,7 @@ func ClientHandshake(rw io.ReadWriter, addr Addr, command Command, user *User) (A
+ 			return nil, err
+ 		}
+ 
+-		if buf[1] != 0 {
++		if buf[0] != 1 || buf[1] != 0 {
+ 			return nil, errors.New("rejected username/password")
+ 		}
+ 	} else if buf[1] != 0 {
+@@ -269,8 +272,14 @@ func ClientHandshake(rw io.ReadWriter, addr Addr, command Command, user *User) (Addr, error) {
+ 	// VER, REP, RSV
+ 	if _, err := io.ReadFull(rw, buf[:3]); err != nil {
+ 		return nil, err
+ 	}
++	if buf[0] != Version || buf[2] != 0 {
++		return nil, errors.New("invalid SOCKS reply header")
++	}
++	if buf[1] != 0 {
++		return nil, Error(buf[1])
++	}
+ 
+ 	return ReadAddr(rw, buf)
+ }
+diff --git a/transport/socks5/farm_connect_test.go b/transport/socks5/farm_connect_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/socks5/farm_connect_test.go
+@@ -0,0 +1,49 @@
++package socks5
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++)
++
++func TestFarmSocks5ConnectReply(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		header    []byte
++		wantError bool
++		refused   bool
++	}{
++		{"success", []byte{5, 0, 0}, false, false},
++		{"refused", []byte{5, 5, 0}, true, true},
++		{"bad version", []byte{4, 0, 0}, true, false},
++		{"bad reserved byte", []byte{5, 0, 1}, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			address := Addr{1, 127, 0, 0, 1, 0, 80}
++			reply := append([]byte{5, 2, 1, 0}, tc.header...)
++			reply = append(reply, address...)
++			writes := new(bytes.Buffer)
++			peer := struct {
++				io.Reader
++				io.Writer
++			}{bytes.NewReader(reply), writes}
++			got, err := ClientHandshake(peer, address, CmdConnect, &User{Username: "synthetic", Password: "synthetic"})
++			if tc.wantError {
++				if err == nil || got != nil {
++					t.Fatalf("expected reply failure, got %v / %v", got, err)
++				}
++				if tc.refused && !errors.Is(err, ErrConnectionRefused) {
++					t.Fatalf("expected connection refused, got %v", err)
++				}
++			} else if err != nil || !bytes.Equal(got, address) {
++				t.Fatalf("expected successful reply, got %v / %v", got, err)
++			}
++			connect := append([]byte{5, CmdConnect, 0}, address...)
++			if !bytes.HasSuffix(writes.Bytes(), connect) {
++				t.Fatal("expected CONNECT after authentication")
++			}
++		})
++	}
++}
+diff --git a/adapter/outbound/socks5.go b/adapter/outbound/socks5.go
+--- a/adapter/outbound/socks5.go
++++ b/adapter/outbound/socks5.go
+@@ -8,6 +8,7 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"strconv"
++	"strings"
+ 
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/component/ca"
+@@ -39,8 +40,34 @@ type Socks5Option struct {
+ 	PrivateKey     string `proxy:"private-key,omitempty"`
+ }
+ 
++const farmSocks5Prefix = "farm-upstream-socks-"
++
++var farmSocks5SpecialNetworks = [...]netip.Prefix{
++	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
++	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
++	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
++	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
++	netip.MustParsePrefix("240.0.0.0/4"),
++}
++
++func farmPublicSocks5Peer(addr net.Addr) bool {
++	peer, ok := addr.(*net.TCPAddr)
++	if !ok || peer == nil {
++		return false
++	}
++	ip := peer.AddrPort().Addr().Unmap()
++	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
++		return false
++	}
++	for _, network := range farmSocks5SpecialNetworks {
++		if network.Contains(ip) {
++			return false
++		}
++	}
++	return true
++}
++
+ // StreamConnContext implements C.ProxyAdapter
+ func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (net.Conn, error) {
++	if strings.HasPrefix(ss.Name(), farmSocks5Prefix) && !farmPublicSocks5Peer(c.RemoteAddr()) {
++		return nil, errors.New("invalid Farm SOCKS5 upstream address")
++	}
+ 	if ss.tls {
+ 		cc := tls.Client(c, ss.tlsConfig)
+ 		err := cc.HandshakeContext(ctx)
+@@ -148,6 +175,11 @@ func (ss *Socks5) clientHandshakeContext(ctx context.Context, c net.Conn, addr soc
+ }
+ 
+ func NewSocks5(option Socks5Option) (*Socks5, error) {
++	if strings.HasPrefix(option.Name, farmSocks5Prefix) && (option.UserName == "" ||
++		option.Password == "" || option.UDP || option.DialerProxy != "" || option.DialerForAPI != nil) {
++		return nil, errors.New("invalid Farm SOCKS5 outbound options")
++	}
++
+ 	var tlsConfig *tls.Config
+ 	if option.TLS {
+ 		var err error
+diff --git a/hub/route/server.go b/hub/route/server.go
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -451,4 +451,4 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func version(w http.ResponseWriter, r *http.Request) {
+-	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version})
++	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version, "farm_socks5_policy": 2})
+ }

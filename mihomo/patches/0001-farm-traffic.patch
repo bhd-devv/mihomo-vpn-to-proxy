@@ -1,0 +1,550 @@
+diff --git a/hub/route/farm_traffic_test.go b/hub/route/farm_traffic_test.go
+new file mode 100644
+index 0000000..a2e9153
+--- /dev/null
++++ b/hub/route/farm_traffic_test.go
+@@ -0,0 +1,37 @@
++package route
++
++import (
++	"regexp"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++func TestFarmTrafficIsUnixOnly(t *testing.T) {
++	for _, test := range []struct {
++		unix   bool
++		method string
++		status int
++	}{
++		{false, http.MethodGet, http.StatusNotFound},
++		{true, http.MethodPost, http.StatusMethodNotAllowed},
++		{true, http.MethodGet, http.StatusOK},
++	} {
++		reply := httptest.NewRecorder()
++		router(false, "", "", Cors{}, test.unix).ServeHTTP(reply, httptest.NewRequest(test.method, "/farm/traffic", nil))
++		if reply.Code != test.status {
++			t.Fatalf("unix=%v method=%s: HTTP %d", test.unix, test.method, reply.Code)
++		}
++		if test.status == http.StatusOK {
++			body := strings.TrimSpace(reply.Body.String())
++			if !regexp.MustCompile(`^\{"version":1,"epoch":"[0-9a-f]{32}","counters":\{\}\}$`).MatchString(body) {
++				t.Fatalf("unexpected empty snapshot: %s", body)
++			}
++			if reply.Header().Get("Cache-Control") != "no-store" {
++				t.Fatal("traffic snapshot can be cached")
++			}
++		}
++	}
++}
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d48..68b9e7c 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -102,7 +102,7 @@ func SetUIPath(path string) {
+ 	uiPath = C.Path.Resolve(path)
+ }
+ 
+-func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
++func router(isDebug bool, secret string, dohServer string, cors Cors, unixControl bool) *chi.Mux {
+ 	r := chi.NewRouter()
+ 	cors.Apply(r)
+ 	if isDebug {
+@@ -123,6 +123,9 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 		r.Get("/", hello)
+ 		r.Get("/logs", getLogs)
+ 		r.Get("/traffic", traffic)
++		if unixControl {
++			r.Get("/farm/traffic", farmTraffic)
++		}
+ 		r.Get("/memory", memory)
+ 		r.Get("/version", version)
+ 		r.Mount("/configs", configRouter())
+@@ -178,7 +181,7 @@ func start(cfg *Config) {
+ 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, false),
+ 		}
+ 		httpServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -239,7 +242,7 @@ func startTLS(cfg *Config) {
+ 			}
+ 		}
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, false),
+ 		}
+ 		tlsServer = server
+ 		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
+@@ -287,7 +290,7 @@ func startUnix(cfg *Config) {
+ 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, true),
+ 		}
+ 		unixServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -318,7 +321,7 @@ func startPipe(cfg *Config) {
+ 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
++			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors, false),
+ 		}
+ 		pipeServer = server
+ 		if err = server.Serve(l); err != nil {
+@@ -368,6 +371,17 @@ func hello(w http.ResponseWriter, r *http.Request) {
+ 	render.JSON(w, r, render.M{"hello": "mihomo"})
+ }
+ 
++func farmTraffic(w http.ResponseWriter, r *http.Request) {
++	w.Header().Set("Cache-Control", "no-store")
++	snapshot, err := statistic.DefaultManager.FarmTrafficSnapshot()
++	if err != nil {
++		render.Status(r, http.StatusServiceUnavailable)
++		render.JSON(w, r, render.M{"message": err.Error()})
++		return
++	}
++	render.JSON(w, r, snapshot)
++}
++
+ func traffic(w http.ResponseWriter, r *http.Request) {
+ 	var wsConn net.Conn
+ 	if r.Header.Get("Upgrade") == "websocket" {
+diff --git a/tunnel/statistic/farm_traffic.go b/tunnel/statistic/farm_traffic.go
+new file mode 100644
+index 0000000..e81d149
+--- /dev/null
++++ b/tunnel/statistic/farm_traffic.go
+@@ -0,0 +1,119 @@
++package statistic
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"math"
++	"strings"
++	"sync"
++	"sync/atomic"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const farmTrafficCapacity = 10_000
++
++var errFarmTrafficOverflow = errors.New("farm traffic counter capacity exceeded")
++
++type FarmTrafficSnapshot struct {
++	Version  int                          `json:"version"`
++	Epoch    string                       `json:"epoch"`
++	Counters map[string]farmTrafficTotals `json:"counters"`
++}
++
++type farmTrafficTotals struct {
++	Upload   uint64 `json:"upload,string"`
++	Download uint64 `json:"download,string"`
++}
++
++type farmTrafficBucket struct {
++	upload   atomic.Uint64
++	download atomic.Uint64
++}
++
++type farmTraffic struct {
++	epoch    string
++	mu       sync.RWMutex
++	buckets  map[string]*farmTrafficBucket
++	overflow atomic.Bool
++}
++
++func newFarmTraffic() *farmTraffic {
++	var epoch [16]byte
++	if _, err := rand.Read(epoch[:]); err != nil {
++		panic("failed to initialize farm traffic epoch")
++	}
++	return &farmTraffic{epoch: hex.EncodeToString(epoch[:]), buckets: make(map[string]*farmTrafficBucket)}
++}
++
++func farmTrafficKey(metadata *C.Metadata, pushToManager bool) string {
++	if !pushToManager || metadata.NetWork != C.TCP || metadata.Type != C.SOCKS5 {
++		return ""
++	}
++	const prefix = "farm-socks-"
++	name := metadata.InName
++	if len(name) != len(prefix)+32 || !strings.HasPrefix(name, prefix) {
++		return ""
++	}
++	for _, c := range name[len(prefix):] {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return ""
++		}
++	}
++	return name
++}
++
++func (f *farmTraffic) bucket(name string) *farmTrafficBucket {
++	f.mu.RLock()
++	b := f.buckets[name]
++	f.mu.RUnlock()
++	if b != nil {
++		return b
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if b = f.buckets[name]; b != nil {
++		return b
++	}
++	if len(f.buckets) >= farmTrafficCapacity {
++		f.overflow.Store(true)
++		return nil
++	}
++	b = &farmTrafficBucket{}
++	f.buckets[name] = b
++	return b
++}
++
++func (f *farmTraffic) add(total *atomic.Uint64, size uint64) {
++	for {
++		before := total.Load()
++		if size > math.MaxUint64-before {
++			f.overflow.Store(true)
++			return
++		}
++		if total.CompareAndSwap(before, before+size) {
++			return
++		}
++	}
++}
++
++func (m *Manager) FarmTrafficSnapshot() (FarmTrafficSnapshot, error) {
++	f := m.farmTraffic
++	f.mu.RLock()
++	defer f.mu.RUnlock()
++	if f.overflow.Load() {
++		return FarmTrafficSnapshot{}, errFarmTrafficOverflow
++	}
++	counters := make(map[string]farmTrafficTotals, len(f.buckets))
++	for name, b := range f.buckets {
++		up, down := b.upload.Load(), b.download.Load()
++		if up != 0 || down != 0 {
++			counters[name] = farmTrafficTotals{Upload: up, Download: down}
++		}
++	}
++	if f.overflow.Load() {
++		return FarmTrafficSnapshot{}, errFarmTrafficOverflow
++	}
++	return FarmTrafficSnapshot{Version: 1, Epoch: f.epoch, Counters: counters}, nil
++}
+diff --git a/tunnel/statistic/farm_traffic_test.go b/tunnel/statistic/farm_traffic_test.go
+new file mode 100644
+index 0000000..3ed6ce4
+--- /dev/null
++++ b/tunnel/statistic/farm_traffic_test.go
+@@ -0,0 +1,143 @@
++package statistic
++
++import (
++	"errors"
++	"fmt"
++	"math"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/metacubex/mihomo/common/buf"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const farmTestName = "farm-socks-0123456789abcdef0123456789abcdef"
++
++type trafficTestConn struct{ C.Conn }
++
++func (trafficTestConn) Read(data []byte) (int, error)  { return copy(data, "abc"), nil }
++func (trafficTestConn) Write(data []byte) (int, error) { return len(data), nil }
++func (trafficTestConn) ReadBuffer(b *buf.Buffer) error {
++	_, err := b.Write([]byte("abcd"))
++	return err
++}
++func (trafficTestConn) WriteBuffer(b *buf.Buffer) error {
++	b.Release()
++	return errors.New("buffered write failed")
++}
++func (trafficTestConn) Close() error              { return nil }
++func (trafficTestConn) Chains() C.Chain           { return nil }
++func (trafficTestConn) ProviderChains() C.Chain   { return nil }
++func (trafficTestConn) RemoteDestination() string { return "" }
++
++func newTestManager() *Manager { return &Manager{farmTraffic: newFarmTraffic()} }
++
++func tcpTestTracker(m *Manager, name string, kind C.Type, push bool, up, down int64) *tcpTracker {
++	return NewTCPTracker(trafficTestConn{}, m, &C.Metadata{Type: kind, NetWork: C.TCP, InName: name}, nil, up, down, push)
++}
++
++func TestFarmTCPAccountingPaths(t *testing.T) {
++	m := newTestManager()
++	tracker := tcpTestTracker(m, farmTestName, C.SOCKS5, true, 10, 20)
++	_, _ = tracker.Write([]byte("ab"))
++	_, _ = tracker.Read(make([]byte, 16))
++	_ = tracker.WriteBuffer(buf.As([]byte("abcde")))
++	readBuffer := buf.New()
++	defer readBuffer.Release()
++	if err := tracker.ReadBuffer(readBuffer); err != nil {
++		t.Fatal(err)
++	}
++	_, writerCounters := tracker.UnwrapWriter()
++	writerCounters[0](7)
++	_, readerCounters := tracker.UnwrapReader()
++	readerCounters[0](8)
++	_ = tracker.Close()
++	m.ResetStatistic()
++	got, err := m.FarmTrafficSnapshot()
++	if err != nil || len(got.Counters) != 1 || got.Counters[farmTestName] != (farmTrafficTotals{24, 35}) {
++		t.Fatalf("closed flow after upstream reset: %+v, %v", got, err)
++	}
++	if tracker.UploadTotal.Load() != 24 || tracker.DownloadTotal.Load() != 35 {
++		t.Fatal("upstream tracker accounting changed")
++	}
++}
++
++type trafficTestPacketConn struct{ C.PacketConn }
++
++func (trafficTestPacketConn) Chains() C.Chain           { return nil }
++func (trafficTestPacketConn) ProviderChains() C.Chain   { return nil }
++func (trafficTestPacketConn) RemoteDestination() string { return "" }
++
++func TestFarmTrafficExclusions(t *testing.T) {
++	m := newTestManager()
++	tcpTestTracker(m, farmTestName, C.SOCKS5, true, 0, 0)
++	tcpTestTracker(m, farmTestName, C.INNER, true, 1, 1)
++	tcpTestTracker(m, farmTestName, C.SOCKS5, false, 1, 1)
++	NewUDPTracker(trafficTestPacketConn{}, m, &C.Metadata{Type: C.SOCKS5, NetWork: C.UDP, InName: farmTestName}, nil, 1, 1, true)
++	for _, invalid := range []string{strings.ToUpper(farmTestName), farmTestName + "\n", farmTestName[:len(farmTestName)-1], farmTestName[:len(farmTestName)-1] + "g", "unmanaged"} {
++		tcpTestTracker(m, invalid, C.SOCKS5, true, 1, 1)
++	}
++	got, err := m.FarmTrafficSnapshot()
++	if err != nil || len(got.Counters) != 0 || len(m.farmTraffic.buckets) != 0 {
++		t.Fatalf("unexpected accounting: %+v, %v", got, err)
++	}
++}
++
++func TestFarmTrafficCapacity(t *testing.T) {
++	m := newTestManager()
++	for i := 0; i < farmTrafficCapacity; i++ {
++		tracker := tcpTestTracker(m, fmt.Sprintf("farm-socks-%032x", i), C.SOCKS5, true, 1, 0)
++		_ = tracker.Close()
++	}
++	tcpTestTracker(m, fmt.Sprintf("farm-socks-%032x", 0), C.SOCKS5, true, 1, 0)
++	got, err := m.FarmTrafficSnapshot()
++	if err != nil || len(got.Counters) != farmTrafficCapacity || got.Counters[fmt.Sprintf("farm-socks-%032x", 0)].Upload != 2 {
++		t.Fatal("existing keys should remain valid at capacity")
++	}
++	tcpTestTracker(m, farmTestName, C.SOCKS5, true, 0, 0)
++	if _, err := m.FarmTrafficSnapshot(); err != nil {
++		t.Fatal("zero-traffic flows must not consume capacity")
++	}
++	tcpTestTracker(m, farmTestName, C.SOCKS5, true, 1, 0)
++	if _, err := m.FarmTrafficSnapshot(); !errors.Is(err, errFarmTrafficOverflow) || len(m.farmTraffic.buckets) != farmTrafficCapacity {
++		t.Fatal("capacity failure must be observable without growing the map")
++	}
++}
++
++func TestFarmTrafficByteOverflow(t *testing.T) {
++	m := newTestManager()
++	tracker := tcpTestTracker(m, farmTestName, C.SOCKS5, true, math.MaxInt64, 0)
++	tracker.accountUpload(math.MaxInt64)
++	tracker.accountUpload(1)
++	got, err := m.FarmTrafficSnapshot()
++	if err != nil || got.Counters[farmTestName].Upload != math.MaxUint64 {
++		t.Fatalf("expected full uint64 range: %+v, %v", got, err)
++	}
++	tracker.accountUpload(1)
++	if _, err := m.FarmTrafficSnapshot(); !errors.Is(err, errFarmTrafficOverflow) {
++		t.Fatal("byte overflow must be observable")
++	}
++}
++
++func TestFarmTrafficConcurrentUpdates(t *testing.T) {
++	m := newTestManager()
++	tracker := tcpTestTracker(m, farmTestName, C.SOCKS5, true, 0, 0)
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 100; j++ {
++				tracker.accountUpload(1)
++				tracker.accountDownload(2)
++				_, _ = m.FarmTrafficSnapshot()
++			}
++		}()
++	}
++	wg.Wait()
++	got, err := m.FarmTrafficSnapshot()
++	if err != nil || got.Counters[farmTestName] != (farmTrafficTotals{800, 1600}) || len(m.farmTraffic.buckets) != 1 {
++		t.Fatalf("concurrent updates were lost: %+v, %v", got, err)
++	}
++}
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index c69746d..d7132da 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -19,6 +19,7 @@ func init() {
+ 		downloadBlip:  atomic.NewInt64(0),
+ 		uploadTotal:   atomic.NewInt64(0),
+ 		downloadTotal: atomic.NewInt64(0),
++		farmTraffic:   newFarmTraffic(),
+ 		pid:           int32(os.Getpid()),
+ 	}
+ 
+@@ -27,6 +28,7 @@ func init() {
+ 
+ type Manager struct {
+ 	connections   xsync.Map[string, Tracker]
++	farmTraffic   *farmTraffic
+ 	uploadTemp    atomic.Int64
+ 	downloadTemp  atomic.Int64
+ 	uploadBlip    atomic.Int64
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 2fbb1cf..c867a46 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -3,6 +3,7 @@ package statistic
+ import (
+ 	"io"
+ 	"net"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+@@ -39,6 +40,9 @@ type tcpTracker struct {
+ 	manager *Manager
+ 
+ 	pushToManager bool `json:"-"`
++	farmKey       string
++	farmOnce      sync.Once
++	farmBucket    *farmTrafficBucket
+ }
+ 
+ func (tt *tcpTracker) ID() string {
+@@ -51,60 +55,63 @@ func (tt *tcpTracker) Info() *TrackerInfo {
+ 
+ func (tt *tcpTracker) Read(b []byte) (int, error) {
+ 	n, err := tt.Conn.Read(b)
+-	download := int64(n)
+-	if tt.pushToManager {
+-		tt.manager.PushDownloaded(download)
+-	}
+-	tt.DownloadTotal.Add(download)
++	tt.accountDownload(int64(n))
+ 	return n, err
+ }
+ 
+ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+ 	err = tt.Conn.ReadBuffer(buffer)
+-	download := int64(buffer.Len())
+-	if tt.pushToManager {
+-		tt.manager.PushDownloaded(download)
+-	}
+-	tt.DownloadTotal.Add(download)
++	tt.accountDownload(int64(buffer.Len()))
+ 	return
+ }
+ 
+ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
+-	return tt.Conn, []N.CountFunc{func(download int64) {
+-		if tt.pushToManager {
+-			tt.manager.PushDownloaded(download)
+-		}
+-		tt.DownloadTotal.Add(download)
+-	}}
++	return tt.Conn, []N.CountFunc{tt.accountDownload}
+ }
+ 
+ func (tt *tcpTracker) Write(b []byte) (int, error) {
+ 	n, err := tt.Conn.Write(b)
+-	upload := int64(n)
+-	if tt.pushToManager {
+-		tt.manager.PushUploaded(upload)
+-	}
+-	tt.UploadTotal.Add(upload)
++	tt.accountUpload(int64(n))
+ 	return n, err
+ }
+ 
+ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 	upload := int64(buffer.Len())
+ 	err = tt.Conn.WriteBuffer(buffer)
++	tt.accountUpload(upload)
++	return
++}
++
++func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
++	return tt.Conn, []N.CountFunc{tt.accountUpload}
++}
++
++func (tt *tcpTracker) accountUpload(upload int64) {
+ 	if tt.pushToManager {
+ 		tt.manager.PushUploaded(upload)
+ 	}
+ 	tt.UploadTotal.Add(upload)
+-	return
++	if b := tt.farmBucketFor(upload); b != nil {
++		tt.manager.farmTraffic.add(&b.upload, uint64(upload))
++	}
+ }
+ 
+-func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
+-	return tt.Conn, []N.CountFunc{func(upload int64) {
+-		if tt.pushToManager {
+-			tt.manager.PushUploaded(upload)
+-		}
+-		tt.UploadTotal.Add(upload)
+-	}}
++func (tt *tcpTracker) accountDownload(download int64) {
++	if tt.pushToManager {
++		tt.manager.PushDownloaded(download)
++	}
++	tt.DownloadTotal.Add(download)
++	if b := tt.farmBucketFor(download); b != nil {
++		tt.manager.farmTraffic.add(&b.download, uint64(download))
++	}
++}
++
++func (tt *tcpTracker) farmBucketFor(size int64) *farmTrafficBucket {
++	if size <= 0 || tt.farmKey == "" || tt.manager.farmTraffic == nil {
++		return nil
++	}
++	tt.farmOnce.Do(func() { tt.farmBucket = tt.manager.farmTraffic.bucket(tt.farmKey) })
++	return tt.farmBucket
+ }
+ 
+ func (tt *tcpTracker) Close() error {
+@@ -133,6 +140,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 			DownloadTotal: atomic.NewInt64(downloadTotal),
+ 		},
+ 		pushToManager: pushToManager,
++		farmKey:       farmTrafficKey(metadata, pushToManager),
+ 	}
+ 
+ 	if pushToManager {
+@@ -143,6 +151,12 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 			manager.PushDownloaded(downloadTotal)
+ 		}
+ 	}
++	if b := t.farmBucketFor(uploadTotal); b != nil {
++		manager.farmTraffic.add(&b.upload, uint64(uploadTotal))
++	}
++	if b := t.farmBucketFor(downloadTotal); b != nil {
++		manager.farmTraffic.add(&b.download, uint64(downloadTotal))
++	}
+ 
+ 	if rule != nil {
+ 		t.TrackerInfo.Rule = rule.RuleType().String()

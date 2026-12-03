@@ -1,0 +1,105 @@
+# VPN Proxy Manager — single compose for Coolify (Docker Compose build pack).
+# Assign your domain in Coolify to the `web` service (port 3000). Nothing else is exposed.
+#
+# Proxies are reachable by other containers attached to the external network
+# ${PROXY_NETWORK} (default: `coolify`, which exists on every Coolify server) at
+# ${PROXY_HOST}:<port> (default host: mihomo-proxy).
+
+services:
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8000
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    expose:
+      - "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  api:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://vpn:${POSTGRES_PASSWORD:?}@postgres:5432/vpn
+      ADMIN_USERNAME: ${ADMIN_USERNAME:?}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      SECRET_KEY: ${SECRET_KEY:?}
+      PROXY_HOST: ${PROXY_HOST:-mihomo-proxy}
+      PORT_RANGE_START: ${PORT_RANGE_START:-20000}
+      PORT_RANGE_END: ${PORT_RANGE_END:-20999}
+      CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-300}
+      PROBE_URL: ${PROBE_URL:-https://api.ipify.org}
+      MIHOMO_HOST: mihomo
+      MIHOMO_RUN_DIR: /run/mihomo
+    volumes:
+      - mihomo-run:/run/mihomo
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mihomo:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mihomo:
+    build: ./mihomo
+    restart: unless-stopped
+    volumes:
+      - mihomo-run:/run/mihomo
+    networks:
+      internal: {}
+      proxy:
+        aliases:
+          - ${PROXY_HOST:-mihomo-proxy}
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -S /run/mihomo/$$(cat /run/mihomo/boot).sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vpn
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: vpn
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vpn -d vpn"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  mihomo-run:
+
+networks:
+  internal: {}
+  proxy:
+    name: ${PROXY_NETWORK:-coolify}
+    external: true

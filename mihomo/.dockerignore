@@ -1,0 +1,7 @@
+*
+!.dockerignore
+!BUILD.md
+!Dockerfile
+!bootstrap.sh
+!patches/
+!patches/0001-farm-traffic.patch
