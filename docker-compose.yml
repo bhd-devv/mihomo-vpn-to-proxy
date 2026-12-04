@@ -17,8 +17,13 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    # Coolify's Traefik reaches the dashboard over its own network; the label makes
+    # Traefik use that network's IP instead of the private `internal` one.
+    labels:
+      - traefik.docker.network=${PROXY_NETWORK:-coolify}
     networks:
       - internal
+      - proxy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
       interval: 30s
