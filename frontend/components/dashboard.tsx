@@ -8,6 +8,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type ProxyItem, type Source, type Status } from "@/lib/api";
 import { ProxiesView } from "@/components/proxies-view";
 import { SourcesView } from "@/components/sources-view";
+import { EventsButton } from "@/components/events-dialog";
 
 export function Dashboard() {
   const status = useQuery({
@@ -52,6 +53,7 @@ export function Dashboard() {
               </Chip>
             </>
           )}
+          <EventsButton />
           <Button variant="ghost" size="sm" onClick={logout}>
             <LogOut /> Вийти
           </Button>

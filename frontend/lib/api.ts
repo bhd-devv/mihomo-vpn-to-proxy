@@ -49,6 +49,18 @@ export type Status = {
   surfshark_catalog: boolean;
 };
 
+export type EventKind = "moved" | "down" | "recovered" | "ip_changed" | "outage" | "outage_over";
+export type ProxyEvent = {
+  id: string;
+  created_at: string;
+  kind: EventKind;
+  proxy_id: string | null;
+  proxy_name: string;
+  data: Record<string, string | number | null>;
+  read: boolean;
+};
+export type Events = { events: ProxyEvent[]; unread: number };
+
 export class ApiError extends Error {
   constructor(
     message: string,

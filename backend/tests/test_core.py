@@ -430,3 +430,55 @@ def test_schedule_staggers_new_proxies():
     fresh = [_row(manager, wg(20021), activate_at=None)]
     manager._schedule(old, fresh)
     assert abs((fresh[0].activate_at - utcnow()).total_seconds()) < 2
+
+
+def test_record_reports_recovery_and_ip_change():
+    from app.mihomo.probe import ProbeResult
+
+    manager = _manager()
+    row = _row(manager, wg(), status="ready", failures=0, last_exit_ip="1.1.1.1")
+    events = manager._record(row, ProbeResult("1.1.1.1", 50, None), outage=False)
+    assert events == []
+    events = manager._record(row, ProbeResult("2.2.2.2", 50, None), outage=False)
+    assert [(e.kind, json.loads(e.data)) for e in events] == [
+        ("ip_changed", {"old": "1.1.1.1", "new": "2.2.2.2"})
+    ]
+    # A single failed check is not reported; coming back after a reported outage is.
+    assert manager._record(row, ProbeResult(None, None, "Timed out"), outage=False) == []
+    assert manager._record(row, ProbeResult("2.2.2.2", 50, None), outage=False) == []
+    row.status, row.failures = "failed", 2
+    events = manager._record(row, ProbeResult("2.2.2.2", 50, None), outage=False)
+    assert [e.kind for e in events] == ["recovered"]
+    assert events[0].proxy_id == row.id
+
+
+def test_down_event_reasons():
+    manager = _manager()
+    row = _row(manager, wg(), server="ua-iev", endpoint="185.1.2.4", name="S · ua-iev")
+    moved = manager._down_event(row, ("ua-iev", "185.1.2.3", "Timed out"))
+    assert moved.kind == "moved" and moved.proxy_name == "S · ua-iev"
+    assert json.loads(moved.data) == {
+        "from_server": "ua-iev",
+        "from_endpoint": "185.1.2.3",
+        "to_server": "ua-iev",
+        "to_endpoint": "185.1.2.4",
+        "error": "Timed out",
+    }
+    assert json.loads(manager._down_event(row, None).data)["reason"] == "moves_exhausted"
+    row.error = "Timed out. No other free server in Ukraine."
+    assert json.loads(manager._down_event(row, None).data)["reason"] == "no_free_server"
+    row.last_ok_at = None
+    assert json.loads(manager._down_event(row, None).data)["reason"] == "never_worked"
+
+
+def test_outage_reported_once_until_it_ends():
+    from app.mihomo.probe import ProbeResult
+
+    manager = _manager()
+    dead = [ProbeResult(None, None, "Timed out")] * 3
+    assert [e.kind for e in manager._outage_events(dead, True, 3)] == ["outage"]
+    assert manager._outage_events(dead, True, 3) == []
+    assert manager._outage_events(dead, False, 3) == []  # nothing works yet
+    alive = [ProbeResult("1.2.3.4", 50, None)]
+    assert [e.kind for e in manager._outage_events(alive, False, 1)] == ["outage_over"]
+    assert manager._outage_events(alive, False, 1) == []

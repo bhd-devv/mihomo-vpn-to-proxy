@@ -2,7 +2,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -58,6 +58,8 @@ class Proxy(Base):
     status: Mapped[str] = mapped_column(String(16), default="pending")
     activate_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     exit_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    # Last exit IP ever seen; unlike exit_ip it survives moves, to report IP changes.
+    last_exit_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -68,6 +70,24 @@ class Proxy(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     source: Mapped[Source] = relationship(back_populates="proxies")
+
+
+class Event(Base):
+    """A notification for the dashboard: a proxy moved, changed IP, went down or came back."""
+
+    __tablename__ = "events"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    # moved | down | recovered | ip_changed | outage | outage_over
+    kind: Mapped[str] = mapped_column(String(24))
+    # No foreign key: the history stays after the proxy is deleted.
+    proxy_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    proxy_name: Mapped[str] = mapped_column(String(120), default="")
+    data: Mapped[str] = mapped_column(Text, default="{}")  # JSON details for the message
+    read: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 engine = create_async_engine(get_settings().database_url, pool_pre_ping=True)

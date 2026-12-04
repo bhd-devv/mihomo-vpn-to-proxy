@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -101,3 +101,18 @@ class StatusOut(BaseModel):
     proxy_host: str
     port_range: tuple[int, int]
     surfshark_catalog: bool
+
+
+class EventOut(BaseModel):
+    id: uuid.UUID
+    created_at: datetime
+    kind: Literal["moved", "down", "recovered", "ip_changed", "outage", "outage_over"]
+    proxy_id: uuid.UUID | None
+    proxy_name: str
+    data: dict[str, Any]
+    read: bool
+
+
+class EventsOut(BaseModel):
+    events: list[EventOut]
+    unread: int

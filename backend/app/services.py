@@ -13,12 +13,12 @@ from datetime import datetime, timedelta
 from ipaddress import IPv4Address
 
 from pydantic import SecretStr, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import Settings
 from .crypto import Cipher, random_token
-from .db import Proxy, SessionLocal, Source, utcnow
+from .db import Event, Proxy, SessionLocal, Source, utcnow
 from .mihomo.config import (
     Binding,
     MihomoConfigError,
@@ -37,6 +37,7 @@ PROVIDERS = ("surfshark", "nordvpn")
 MAX_BATCH = 50
 _PROBE_CONCURRENCY = 8
 _CHECK_TICK_SECONDS = 5  # how often the check loop looks for due re-checks
+_EVENT_RETENTION = timedelta(days=30)
 _FAILURE_HINT = {
     "nordvpn": "Check the NordVPN service credentials (not the account e-mail/password).",
     "surfshark": "Check that the WireGuard key is registered in the Surfshark dashboard.",
@@ -98,6 +99,18 @@ def _due(row: Proxy, recheck_before: datetime) -> bool:
     )
 
 
+def _event(kind: str, row: Proxy | None, **data: object) -> Event:
+    return Event(
+        id=uuid.uuid4(),
+        kind=kind,
+        proxy_id=row.id if row else None,
+        proxy_name=row.name if row else "",
+        data=json.dumps(data, default=str),
+        created_at=utcnow(),
+        read=False,
+    )
+
+
 def _port(proxy: Proxy) -> int:
     return proxy.port
 
@@ -118,6 +131,7 @@ class ProxyManager:
         self._next_activation: datetime | None = None
         self._check_now = asyncio.Event()
         self._full_check_due = False
+        self._outage = False  # reported once when it starts and once when it ends
 
     # ------------------------------------------------------------------ sources
 
@@ -527,21 +541,56 @@ class ProxyManager:
                 (len(rows) >= 3 and len(failed) == len(rows))
                 or not await internet_available(self._probe_urls())
             )
+            events: list[Event] = []
             for row, result in zip(rows, results, strict=True):
                 if result is not None:
-                    self._record(row, result, outage)
-            movable = [
-                r
-                for r in failed
-                if not outage
-                and r.failures >= settings.failures_before_move
-                and r.last_ok_at is not None
-                and r.moves < settings.max_moves
-            ]
-            moved = await self._move_all(session, movable) if movable else 0
+                    events += self._record(row, result, outage)
+            events += self._outage_events(results, outage, len(rows))
+            # A proxy is reported down once, when its failures reach the move threshold.
+            down = [r for r in failed if not outage and r.failures == settings.failures_before_move]
+            movable = [r for r in down if r.last_ok_at is not None and r.moves < settings.max_moves]
+            moved = await self._move_all(session, movable) if movable else {}
+            events += [self._down_event(row, moved.get(row.id)) for row in down]
+            session.add_all(events)
+            cutoff = utcnow() - _EVENT_RETENTION
+            await session.execute(delete(Event).where(Event.created_at < cutoff))
             await session.commit()
         if moved:
             self.wake()
+
+    def _down_event(self, row: Proxy, moved_from: tuple[str, str, str] | None) -> Event:
+        """The event for a proxy that just stopped passing traffic: moved, or why not."""
+        if moved_from is not None:
+            server, endpoint, error = moved_from
+            return _event(
+                "moved",
+                row,
+                from_server=server,
+                from_endpoint=endpoint,
+                to_server=row.server,
+                to_endpoint=row.endpoint,
+                error=error,
+            )
+        if row.last_ok_at is None:
+            reason = "never_worked"
+        elif self.settings.max_moves == 0:
+            reason = "moves_disabled"
+        elif "No other free server" in (row.error or ""):
+            reason = "no_free_server"
+        else:
+            reason = "moves_exhausted"
+        return _event("down", row, reason=reason, error=row.error or "")
+
+    def _outage_events(
+        self, results: Sequence[ProbeResult | None], outage: bool, checked: int
+    ) -> list[Event]:
+        if outage and not self._outage:
+            self._outage = True
+            return [_event("outage", None, proxies=checked)]
+        if self._outage and not outage and any(r and r.exit_ip for r in results):
+            self._outage = False
+            return [_event("outage_over", None)]
+        return []
 
     def _probe_urls(self) -> list[str]:
         urls = [self.settings.probe_url, self.settings.probe_fallback_url]
@@ -562,24 +611,33 @@ class ProxyManager:
                 self._probe_urls(),
             )
 
-    def _record(self, row: Proxy, result: ProbeResult, outage: bool) -> None:
+    def _record(self, row: Proxy, result: ProbeResult, outage: bool) -> list[Event]:
+        """Store a probe result; return the events it causes (recovery, new exit IP)."""
         row.checked_at = utcnow()
         row.latency_ms = result.latency_ms
+        events: list[Event] = []
         if result.exit_ip is not None:
+            if row.status == "failed" and row.failures >= self.settings.failures_before_move:
+                events.append(
+                    _event("recovered", row, exit_ip=result.exit_ip, since=row.last_ok_at)
+                )
+            if row.last_exit_ip and row.last_exit_ip != result.exit_ip:
+                events.append(_event("ip_changed", row, old=row.last_exit_ip, new=result.exit_ip))
+            row.last_exit_ip = result.exit_ip
             row.status = "ready"
             row.exit_ip = result.exit_ip
             row.error = None
             row.failures = 0
             row.moves = 0
             row.last_ok_at = row.checked_at
-            return
+            return events
         row.status = "failed"
         if outage:
             row.error = (
                 f"{result.error}. The server itself has no internet access or Mihomo is down; "
                 "not moving proxies."
             )
-            return
+            return events
         row.failures += 1
         row.error = result.error
         if result.latency_ms is None:
@@ -587,12 +645,16 @@ class ProxyManager:
             if row.moves:
                 hint = f"Moving to another server did not help. {hint}"
             row.error = f"{result.error}. {hint}".strip()
+        return events
 
-    async def _move_all(self, session: AsyncSession, rows: Sequence[Proxy]) -> int:
+    async def _move_all(
+        self, session: AsyncSession, rows: Sequence[Proxy]
+    ) -> dict[uuid.UUID, tuple[str, str, str]]:
+        """Move each row to a free server; return the moved ones' old server, IP and error."""
         async with self._apply_lock:
             sources = {s.id: s for s in await session.scalars(select(Source))}
             everything = list(await session.scalars(select(Proxy)))
-            moved = 0
+            moved: dict[uuid.UUID, tuple[str, str, str]] = {}
             for row in rows:
                 source = sources.get(row.source_id)
                 if source is None:
@@ -604,8 +666,9 @@ class ProxyManager:
                 }
                 taken = {p.endpoint or p.server for p in everything if p.source_id in same}
                 old = f"{row.server} {row.endpoint}".strip()
+                before = (row.server, row.endpoint, row.error or "")
                 if await self._move(row, source, taken):
-                    moved += 1
+                    moved[row.id] = before
                     log.info(
                         "Proxy %s moved from %s to %s %s", row.id, old, row.server, row.endpoint
                     )

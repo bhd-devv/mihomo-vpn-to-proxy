@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -6,17 +7,19 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import check_credentials, issue_token, require_user
 from .config import Settings, get_settings
-from .db import Proxy, Source, get_session
+from .db import Event, Proxy, Source, get_session
 from .schemas import (
     CountriesOut,
     CountryOut,
     CreateProxiesIn,
     CreateProxiesOut,
+    EventOut,
+    EventsOut,
     IdsIn,
     LoginIn,
     LoginOut,
@@ -258,6 +261,53 @@ async def export_proxies(
         else:
             lines.append(f"{fmt}://{p.username}:{p.password}@{p.host}:{p.port}")
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+# ------------------------------------------------------------------ events
+
+
+@api.get("/events", response_model=EventsOut)
+async def list_events(
+    session: Session, limit: Annotated[int, Query(ge=1, le=500)] = 100
+) -> EventsOut:
+    rows = await session.scalars(select(Event).order_by(Event.created_at.desc()).limit(limit))
+    unread = await session.scalar(select(func.count()).select_from(Event).where(~Event.read))
+    return EventsOut(
+        events=[
+            EventOut(
+                id=e.id,
+                created_at=e.created_at,
+                kind=e.kind,
+                proxy_id=e.proxy_id,
+                proxy_name=e.proxy_name,
+                data=json.loads(e.data or "{}"),
+                read=e.read,
+            )
+            for e in rows
+        ],
+        unread=unread or 0,
+    )
+
+
+@api.post("/events/read")
+async def read_events(session: Session) -> dict[str, int]:
+    result = await session.execute(update(Event).where(~Event.read).values(read=True))
+    await session.commit()
+    return {"read": result.rowcount or 0}
+
+
+@api.delete("/events/{event_id}")
+async def delete_event(event_id: uuid.UUID, session: Session) -> dict[str, int]:
+    result = await session.execute(delete(Event).where(Event.id == event_id))
+    await session.commit()
+    return {"deleted": result.rowcount or 0}
+
+
+@api.delete("/events")
+async def clear_events(session: Session) -> dict[str, int]:
+    result = await session.execute(delete(Event))
+    await session.commit()
+    return {"deleted": result.rowcount or 0}
 
 
 app.include_router(api, prefix="/api")
