@@ -47,12 +47,15 @@ export function CreateProxiesDialog({
     (options?.find((c) => c.available > 0) ?? options?.[0])?.name ??
     "";
   const selected = options?.find((c) => c.name === country);
+  // One proxy per server per source, so the country's free servers cap the count.
+  const maxCount = Math.max(1, Math.min(50, selected?.available ?? 50));
+  const amount = Math.min(count, maxCount);
 
   const create = useMutation({
     mutationFn: () =>
       api<Result>("proxies", {
         method: "POST",
-        body: { source_id: source!.id, country, count },
+        body: { source_id: source!.id, country, count: amount },
       }),
     onSuccess: (data) => {
       setResult(data);
@@ -132,10 +135,18 @@ export function CreateProxiesDialog({
               id="cp-count"
               type="number"
               min={1}
-              max={Math.min(50, selected?.available ?? 50) || 1}
-              value={count}
-              onChange={(e) => setCount(Math.max(1, Number(e.target.value) || 1))}
+              max={maxCount}
+              value={amount}
+              onChange={(e) =>
+                setCount(Math.min(maxCount, Math.max(1, Number(e.target.value) || 1)))
+              }
             />
+            {selected && selected.available > 0 && selected.available < 50 && (
+              <p className="text-xs text-dim">
+                Максимум {selected.available}: один проксі з цього джерела на кожен сервер
+                (IP). Щоб мати більше, додайте ще одне джерело (інший ключ).
+              </p>
+            )}
           </div>
           <ErrorText error={create.error} />
           {result && (
@@ -166,7 +177,7 @@ export function CreateProxiesDialog({
             form="create-proxies"
             disabled={create.isPending || !source || !country || selected?.available === 0}
           >
-            {create.isPending ? "Створення…" : `Створити ${count}`}
+            {create.isPending ? "Створення…" : `Створити ${amount}`}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -72,7 +72,7 @@ export function ProxiesView({
         (!country || p.country === country) &&
         (!status || p.status === status) &&
         (!q ||
-          [p.name, p.server, p.country, p.city, p.exit_ip ?? "", String(p.port), p.source_name]
+          [p.name, p.server, p.endpoint, p.country, p.city, p.exit_ip ?? "", String(p.port), p.source_name]
             .join(" ")
             .toLowerCase()
             .includes(q)),
@@ -244,6 +244,7 @@ export function ProxiesView({
                     <div className="font-medium">{p.name}</div>
                     <div className="text-xs text-muted-foreground">
                       {PROVIDER_LABEL[p.provider]} · {p.server}
+                      {p.endpoint && <span className="num"> · {p.endpoint}</span>}
                     </div>
                   </TableCell>
                   <TableCell>

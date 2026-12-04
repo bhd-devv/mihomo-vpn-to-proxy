@@ -167,13 +167,23 @@ def test_parse_catalog():
             "timestamp": 1764547200,
             "servers": [
                 {"vpn": "openvpn", "hostname": "x"},
-                {"vpn": "wireguard", "hostname": "nl-ams.prod.surfshark.com", "country": "Netherlands", "city": "Amsterdam", "wgpubkey": KEY_B},
+                {"vpn": "wireguard", "hostname": "nl-ams.prod.surfshark.com", "country": "Netherlands", "city": "Amsterdam", "wgpubkey": KEY_B, "ips": ["5.6.7.9", "5.6.7.8", "10.0.0.1", "5.6.7.8", "2001:db8::1", "junk"]},
                 {"vpn": "wireguard", "hostname": "bad host", "country": "X", "wgpubkey": KEY_B},
             ],
         }
     ).encode()
     snapshot = surfshark.parse_catalog(raw)
     assert [p.hostname for p in snapshot.peers] == ["nl-ams.prod.surfshark.com"]
+    # Only public IPv4s, deduplicated and sorted.
+    peer = snapshot.peers[0]
+    assert [str(ip) for ip in peer.ips] == ["5.6.7.8", "5.6.7.9"]
+    # Live DNS answers come first, then the rest of the catalog, without duplicates.
+    live = (IPv4Address("5.6.7.9"), IPv4Address("1.2.3.4"))
+    assert [str(ip) for ip in surfshark.peer_endpoints(peer, live)] == [
+        "5.6.7.9",
+        "1.2.3.4",
+        "5.6.7.8",
+    ]
 
 
 def test_observation_parsing():

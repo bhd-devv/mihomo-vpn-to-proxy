@@ -17,6 +17,7 @@ export type ProxyItem = {
   provider: Provider;
   name: string;
   server: string;
+  endpoint: string;
   country: string;
   city: string;
   host: string;

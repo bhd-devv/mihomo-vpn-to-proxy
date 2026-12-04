@@ -2,7 +2,7 @@
 
 Ported from jrd-tg-farm (TF-17). A source is either a client private key registered in the
 Surfshark dashboard, or a full WireGuard `.conf` downloaded from it. Servers come from the
-public gluetun catalog, loaded once at startup.
+public gluetun catalog (with every server IP behind each location), reloaded periodically.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import socket
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from ipaddress import (
@@ -275,6 +276,23 @@ class SurfsharkPeer:
     country: str
     city: str
     public_key: str
+    # Servers behind the location hostname. One WireGuard key may hold one session per
+    # server IP, so each IP can carry its own proxy.
+    ips: tuple[IPv4Address, ...] = ()
+
+
+def _public_ipv4s(values: object) -> tuple[IPv4Address, ...]:
+    if not isinstance(values, list):
+        return ()
+    found: set[IPv4Address] = set()
+    for value in values:
+        try:
+            ip = ip_address(value) if isinstance(value, str) else None
+        except ValueError:
+            continue
+        if isinstance(ip, IPv4Address) and ip.is_global and not ip.is_multicast:
+            found.add(ip)
+    return tuple(sorted(found))
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,7 +326,13 @@ def parse_catalog(raw: bytes) -> SurfsharkSnapshot:
             or not valid_wireguard_key(key)
         ):
             continue
-        peers[normalized] = SurfsharkPeer(normalized, country.strip(), str(city or "").strip(), key)
+        peers[normalized] = SurfsharkPeer(
+            normalized,
+            country.strip(),
+            str(city or "").strip(),
+            key,
+            _public_ipv4s(row.get("ips")),
+        )
     if not peers:
         raise ValueError("Surfshark catalog has no WireGuard servers")
     snapshot_date = (
@@ -346,21 +370,27 @@ class SurfsharkCatalog:
             log.warning("Surfshark catalog unavailable: %s", error)
 
 
-async def resolve_peer(hostname: str) -> IPv4Address | None:
-    """Resolve a provider hostname to a public IPv4 (Mihomo WireGuard needs a literal IP)."""
+async def resolve_peer(hostname: str) -> tuple[IPv4Address, ...]:
+    """Current public IPv4s of a location hostname (Mihomo WireGuard needs a literal IP).
+
+    Surfshark DNS rotates through the location's servers, so this returns the ones it
+    hands out right now; they are the most likely to be live.
+    """
     normalized = normalize_hostname(hostname)
     if normalized is None:
-        return None
+        return ()
     try:
         async with asyncio.timeout(_RESOLVE_TIMEOUT):
             answers = await asyncio.get_running_loop().getaddrinfo(
                 normalized + ".", None, family=socket.AF_INET, type=socket.SOCK_DGRAM
             )
     except (OSError, TimeoutError):
-        return None
-    for family, _, _, _, sockaddr in answers:
-        if family == socket.AF_INET:
-            ip = IPv4Address(sockaddr[0])
-            if ip.is_global and not ip.is_multicast:
-                return ip
-    return None
+        return ()
+    return _public_ipv4s(
+        [sockaddr[0] for family, _, _, _, sockaddr in answers if family == socket.AF_INET]
+    )
+
+
+def peer_endpoints(peer: SurfsharkPeer, live: Sequence[IPv4Address]) -> list[IPv4Address]:
+    """All server IPs of a location: live DNS answers first, then the rest of the catalog."""
+    return list(dict.fromkeys([*live, *peer.ips]))

@@ -69,6 +69,7 @@ class ProxyOut(BaseModel):
     provider: Provider
     name: str
     server: str
+    endpoint: str
     country: str
     city: str
     host: str

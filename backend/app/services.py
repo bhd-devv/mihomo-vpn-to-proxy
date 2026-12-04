@@ -134,22 +134,39 @@ class ProxyManager:
     async def countries(
         self, session: AsyncSession, provider: str, source_id: uuid.UUID | None
     ) -> list[Country]:
+        # Units a source can hold one proxy on: Surfshark server IPs, Nord SOCKS5 hosts.
+        units: list[tuple[str, str]]
         if provider == "surfshark":
-            servers = [(p.hostname, p.country) for p in self.catalog.require().peers]
+            units = [
+                (str(ip), peer.country)
+                for peer in self.catalog.require().peers
+                for ip in peer.ips or (peer.hostname,)
+            ]
         elif provider == "nordvpn":
-            servers = [(s.hostname, s.country) for s in nordvpn.SERVERS]
+            units = [(s.hostname, s.country) for s in nordvpn.SERVERS]
         else:
             raise ServiceError("Unknown provider")
         used: set[str] = set()
         if source_id is not None:
-            used = set(
-                await session.scalars(select(Proxy.server).where(Proxy.source_id == source_id))
-            )
+            source = await session.get(Source, source_id)
+            if source is not None and source.provider == "surfshark":
+                # Sources sharing one WireGuard key share its server IPs.
+                rows = await session.execute(
+                    select(Proxy.endpoint, Proxy.server)
+                    .join(Source)
+                    .where(Source.provider == "surfshark", Source.fingerprint == source.fingerprint)
+                )
+                for endpoint, server in rows.tuples():
+                    used.update((endpoint, server))
+            elif source is not None:
+                used = set(
+                    await session.scalars(select(Proxy.server).where(Proxy.source_id == source_id))
+                )
         totals: dict[str, list[int]] = {}
-        for hostname, country in servers:
+        for unit, country in units:
             entry = totals.setdefault(country, [0, 0])
             entry[0] += 1
-            if hostname not in used:
+            if unit not in used:
                 entry[1] += 1
         return [Country(name, t[0], t[1]) for name, t in sorted(totals.items())]
 
@@ -175,7 +192,7 @@ class ProxyManager:
             secret = self.cipher.decrypt_json(source.secret)
             if source.provider == "surfshark":
                 result = await self._create_surfshark(
-                    session, source, secret, existing, used_servers, country, count, ports
+                    session, source, secret, existing, country, count, ports
                 )
             else:
                 result = self._create_nord(
@@ -193,6 +210,7 @@ class ProxyManager:
         country: str,
         city: str,
         port: int,
+        endpoint: str = "",
         make_binding,  # noqa: ANN001 - callable(proxy_id, port, user, password) -> Binding
     ) -> Proxy:
         proxy_id = uuid.uuid4()
@@ -203,12 +221,15 @@ class ProxyManager:
         except (ValidationError, MihomoConfigError) as error:
             raise ServiceError(f"Invalid tunnel parameters for {server}: {error}") from None
         short = server.split(".")[0]
+        if endpoint:
+            short = f"{short} {endpoint}"
         return Proxy(
             id=proxy_id,
             source_id=source.id,
             provider=source.provider,
             name=f"{source.name} · {short}",
             server=server,
+            endpoint=endpoint,
             country=country,
             city=city,
             port=port,
@@ -224,7 +245,6 @@ class ProxyManager:
         source: Source,
         secret: dict[str, object],
         existing: Sequence[Proxy],
-        used_servers: set[str],
         country: str,
         count: int,
         ports: list[int],
@@ -234,7 +254,7 @@ class ProxyManager:
             snapshot = self.catalog.require()
         except surfshark.SurfsharkError as error:
             raise ServiceError(str(error), 503) from None
-        # A WireGuard key may hold one session per server: skip endpoints this key already uses
+        # A WireGuard key may hold one session per server IP: skip IPs this key already uses
         # (also across sources that share the same key).
         used_endpoints: set[str] = set()
         for proxy in existing:
@@ -242,26 +262,26 @@ class ProxyManager:
                 continue
             data = self.cipher.decrypt_json(proxy.binding)
             if data.get("private_key") == params.private_key:
-                used_servers.add(proxy.server)
                 used_endpoints.add(str(data.get("endpoint")))
-        candidates = [
-            peer
-            for peer in snapshot.peers
-            if peer.country.casefold() == country.casefold() and peer.hostname not in used_servers
-        ][: count * 3]
-        addresses = await asyncio.gather(*(surfshark.resolve_peer(p.hostname) for p in candidates))
+        peers = [p for p in snapshot.peers if p.country.casefold() == country.casefold()]
+        live = await asyncio.gather(*(surfshark.resolve_peer(p.hostname) for p in peers))
+        queues = [
+            [ip for ip in surfshark.peer_endpoints(peer, ips) if str(ip) not in used_endpoints]
+            for peer, ips in zip(peers, live, strict=True)
+        ]
+        # Spread the batch over the country's locations (cities, static servers) first.
+        picks: list[tuple[surfshark.SurfsharkPeer, IPv4Address]] = []
+        while len(picks) < min(count, len(ports)) and any(queues):
+            for peer, queue in zip(peers, queues, strict=True):
+                while queue and str(queue[0]) in used_endpoints:
+                    queue.pop(0)
+                if queue and len(picks) < count:
+                    endpoint = queue.pop(0)
+                    used_endpoints.add(str(endpoint))
+                    picks.append((peer, endpoint))
 
         result = CreateResult()
-        free_ports = iter(ports)
-        for peer, endpoint in zip(candidates, addresses, strict=True):
-            if len(result.created) == count:
-                break
-            if endpoint is None or str(endpoint) in used_endpoints:
-                continue
-            port = next(free_ports, None)
-            if port is None:
-                break
-            used_endpoints.add(str(endpoint))
+        for (peer, endpoint), port in zip(picks, ports, strict=False):
 
             def make(pid, lport, user, pwd, peer=peer, endpoint=endpoint):  # noqa: ANN001
                 return WireguardBinding(
@@ -269,7 +289,7 @@ class ProxyManager:
                     listen_port=lport,
                     username=SecretStr(user),
                     password=SecretStr(pwd),
-                    endpoint=IPv4Address(endpoint),
+                    endpoint=endpoint,
                     endpoint_port=params.port,
                     address=params.address,
                     dns=params.dns,
@@ -285,6 +305,7 @@ class ProxyManager:
                 country=peer.country,
                 city=peer.city,
                 port=port,
+                endpoint=str(endpoint),
                 make_binding=make,
             )
             session.add(proxy)
@@ -294,7 +315,7 @@ class ProxyManager:
             reason = (
                 "no free ports left in the pool"
                 if len(ports) < count
-                else "not enough unused servers in this country"
+                else "not enough unused server IPs in this country"
             )
             result.failed.extend([reason] * missing)
         return result
@@ -442,6 +463,22 @@ class ProxyManager:
             row.error = result.error
             if result.exit_ip is None and result.latency_ms is None:
                 row.error = f"{result.error}. {_FAILURE_HINT.get(row.provider, '')}".strip()
+
+    async def backfill_endpoints(self) -> None:
+        """Fill `endpoint` for Surfshark proxies created before it was stored."""
+        async with SessionLocal() as session:
+            rows = await session.scalars(
+                select(Proxy).where(Proxy.provider == "surfshark", Proxy.endpoint == "")
+            )
+            changed = 0
+            for proxy in rows:
+                endpoint = self.cipher.decrypt_json(proxy.binding).get("endpoint")
+                if endpoint:
+                    proxy.endpoint = str(endpoint)
+                    changed += 1
+            if changed:
+                await session.commit()
+                log.info("Stored server IP for %d existing proxies", changed)
 
     async def run_forever(self) -> None:
         interval = self.settings.reconcile_interval_seconds

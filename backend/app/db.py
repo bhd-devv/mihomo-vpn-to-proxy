@@ -34,7 +34,10 @@ class Source(Base):
 
 class Proxy(Base):
     __tablename__ = "proxies"
-    __table_args__ = (UniqueConstraint("source_id", "server", name="uq_proxy_source_server"),)
+    # One proxy per server IP (Surfshark) or SOCKS5 host (Nord, endpoint "") per source.
+    __table_args__ = (
+        UniqueConstraint("source_id", "server", "endpoint", name="uq_proxy_source_endpoint"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     source_id: Mapped[uuid.UUID] = mapped_column(
@@ -43,6 +46,7 @@ class Proxy(Base):
     provider: Mapped[str] = mapped_column(String(32))
     name: Mapped[str] = mapped_column(String(120))
     server: Mapped[str] = mapped_column(String(253))
+    endpoint: Mapped[str] = mapped_column(String(45), default="", server_default="")
     country: Mapped[str] = mapped_column(String(100))
     city: Mapped[str] = mapped_column(String(120), default="")
     port: Mapped[int] = mapped_column(Integer, unique=True)

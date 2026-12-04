@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
     manager = ProxyManager(get_settings())
     app.state.manager = manager
     await manager.catalog.load()
+    await manager.backfill_endpoints()
     loop = asyncio.create_task(manager.run_forever())
     catalog_retry = asyncio.create_task(_retry_catalog(manager))
     try:
@@ -178,6 +179,7 @@ def _proxy_out(proxy: Proxy, source_name: str, manager: ProxyManager) -> ProxyOu
         provider=proxy.provider,  # type: ignore[arg-type]
         name=proxy.name,
         server=proxy.server,
+        endpoint=proxy.endpoint,
         country=proxy.country,
         city=proxy.city,
         host=manager.settings.proxy_host,
