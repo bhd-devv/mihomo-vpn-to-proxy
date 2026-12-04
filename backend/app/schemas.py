@@ -78,7 +78,8 @@ class ProxyOut(BaseModel):
     port: int
     username: str
     password: str
-    status: Literal["pending", "ready", "failed"]
+    status: Literal["queued", "pending", "ready", "failed"]
+    activate_at: datetime | None
     exit_ip: str | None
     latency_ms: int | None
     error: str | None

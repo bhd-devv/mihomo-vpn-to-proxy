@@ -166,8 +166,9 @@ export function CreateProxiesDialog({
           {result && (
             <div className="rounded-md border bg-muted/40 p-2 text-xs">
               <p>
-                Створено: <b>{result.created.length}</b>. Вони з’являться в таблиці та
-                перевіряться автоматично.
+                Створено: <b>{result.created.length}</b>. Вони запускаються по черзі з
+                випадковою паузою 5–30 с між проксі, щоб не створювати сплеск підключень до
+                провайдера, і перевіряться автоматично.
               </p>
               {result.failed.length > 0 && (
                 <ul className="mt-1 list-disc pl-4 text-destructive">

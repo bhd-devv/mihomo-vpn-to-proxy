@@ -30,12 +30,18 @@ class Settings(BaseSettings):
     recheck_after_seconds: int = Field(default=20, ge=5)
     failures_before_move: int = Field(default=2, ge=1)
     max_moves: int = Field(default=2, ge=0)
+    # New proxies go live one by one, a random number of seconds apart, so the provider does
+    # not see a burst of new sessions from one key.
+    create_delay_min_seconds: int = Field(default=5, ge=0)
+    create_delay_max_seconds: int = Field(default=30, ge=0)
     reconcile_interval_seconds: int = Field(default=10, ge=2)
 
     @model_validator(mode="after")
     def _check_range(self) -> "Settings":
         if self.port_range_end < self.port_range_start:
             raise ValueError("PORT_RANGE_END must be >= PORT_RANGE_START")
+        if self.create_delay_max_seconds < self.create_delay_min_seconds:
+            raise ValueError("CREATE_DELAY_MAX_SECONDS must be >= CREATE_DELAY_MIN_SECONDS")
         return self
 
 

@@ -194,6 +194,7 @@ def _proxy_out(proxy: Proxy, source_name: str, manager: ProxyManager) -> ProxyOu
         username=proxy.username,
         password=manager.password(proxy),
         status=proxy.status,  # type: ignore[arg-type]
+        activate_at=proxy.activate_at,
         exit_ip=proxy.exit_ip,
         latency_ms=proxy.latency_ms,
         error=proxy.error,
@@ -246,7 +247,7 @@ async def export_proxies(
     session: Session,
     manager: Manager,
     fmt: Annotated[str, Query(alias="format", pattern="^(socks5|http|plain)$")] = "socks5",
-    status: Annotated[str | None, Query(pattern="^(pending|ready|failed)$")] = None,
+    status: Annotated[str | None, Query(pattern="^(queued|pending|ready|failed)$")] = None,
 ) -> str:
     lines = []
     for p in await _all_proxies(session, manager):

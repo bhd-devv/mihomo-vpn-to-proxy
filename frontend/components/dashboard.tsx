@@ -20,7 +20,9 @@ export function Dashboard() {
     queryKey: ["proxies"],
     queryFn: () => api<ProxyItem[]>("proxies"),
     refetchInterval: (query) =>
-      query.state.data?.some((p) => p.status === "pending") ? 3_000 : 15_000,
+      query.state.data?.some((p) => p.status === "pending" || p.status === "queued")
+        ? 3_000
+        : 15_000,
   });
 
   async function logout() {

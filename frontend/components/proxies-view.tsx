@@ -22,7 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { CopyButton, ErrorText, Select, timeAgo } from "@/components/common";
+import { CopyButton, ErrorText, Select, timeAgo, timeUntil } from "@/components/common";
 import { CreateProxiesDialog } from "@/components/create-proxies-dialog";
 import {
   PROVIDER_LABEL,
@@ -33,8 +33,12 @@ import {
   type Source,
 } from "@/lib/api";
 
-const STATUS: Record<ProxyStatus, { label: string; variant: "success" | "warning" | "destructive" }> =
+const STATUS: Record<
+  ProxyStatus,
+  { label: string; variant: "success" | "warning" | "destructive" | "secondary" }
+> =
   {
+    queued: { label: "У черзі", variant: "secondary" },
     ready: { label: "Працює", variant: "success" },
     pending: { label: "Перевірка", variant: "warning" },
     failed: { label: "Помилка", variant: "destructive" },
@@ -151,6 +155,7 @@ export function ProxiesView({
         </Select>
         <Select value={status} onChange={(e) => setStatus(e.target.value)} className="w-32">
           <option value="">Усі статуси</option>
+          <option value="queued">У черзі</option>
           <option value="ready">Працює</option>
           <option value="pending">Перевірка</option>
           <option value="failed">Помилка</option>
@@ -281,7 +286,9 @@ export function ProxiesView({
                     {p.error && p.status !== "ready" && (
                       <div className="mt-1 w-56 text-xs whitespace-normal break-words text-destructive">{p.error}</div>
                     )}
-                    <div className="mt-0.5 text-xs text-dim">{timeAgo(p.checked_at)}</div>
+                    <div className="mt-0.5 text-xs text-dim">
+                      {p.status === "queued" ? timeUntil(p.activate_at) : timeAgo(p.checked_at)}
+                    </div>
                   </TableCell>
                   <TableCell>
                     <div className="num text-xs">{p.exit_ip ?? "—"}</div>

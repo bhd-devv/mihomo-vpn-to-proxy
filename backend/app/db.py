@@ -54,7 +54,9 @@ class Proxy(Base):
     password: Mapped[str] = mapped_column(Text)  # encrypted
     binding: Mapped[str] = mapped_column(Text)  # encrypted JSON (Mihomo binding)
 
+    # queued (waiting for activate_at, not in Mihomo yet) → pending → ready / failed
     status: Mapped[str] = mapped_column(String(16), default="pending")
+    activate_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     exit_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

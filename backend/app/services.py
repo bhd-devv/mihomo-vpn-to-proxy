@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import uuid
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from ipaddress import IPv4Address
@@ -34,6 +36,7 @@ log = logging.getLogger(__name__)
 PROVIDERS = ("surfshark", "nordvpn")
 MAX_BATCH = 50
 _PROBE_CONCURRENCY = 8
+_CHECK_TICK_SECONDS = 5  # how often the check loop looks for due re-checks
 _FAILURE_HINT = {
     "nordvpn": "Check the NordVPN service credentials (not the account e-mail/password).",
     "surfshark": "Check that the WireGuard key is registered in the Surfshark dashboard.",
@@ -80,6 +83,10 @@ class Country:
     virtual: bool = False  # every location in the country is virtual
 
 
+def _activation(row: Proxy) -> datetime:
+    return row.activate_at or row.created_at or utcnow()
+
+
 def _due(row: Proxy, recheck_before: datetime) -> bool:
     """New proxies, and failed ones whose last check is older than the re-check delay."""
     if row.status == "pending":
@@ -89,6 +96,10 @@ def _due(row: Proxy, recheck_before: datetime) -> bool:
         and row.failures >= 1
         and (row.checked_at is None or row.checked_at <= recheck_before)
     )
+
+
+def _port(proxy: Proxy) -> int:
+    return proxy.port
 
 
 class ProxyManager:
@@ -104,6 +115,9 @@ class ProxyManager:
         self._applied_fingerprint: str | None = None
         self.mihomo_error: str | None = None
         self._probe_semaphore = asyncio.Semaphore(_PROBE_CONCURRENCY)
+        self._next_activation: datetime | None = None
+        self._check_now = asyncio.Event()
+        self._full_check_due = False
 
     # ------------------------------------------------------------------ sources
 
@@ -226,9 +240,28 @@ class ProxyManager:
                 result = self._create_nord(
                     session, source, secret, used_servers, country, count, ports
                 )
+            self._schedule(
+                existing, sorted((o for o in session.new if isinstance(o, Proxy)), key=_port)
+            )
             await session.commit()
         self.wake()
         return result
+
+    def _schedule(self, existing: Sequence[Proxy], new: Sequence[Proxy]) -> None:
+        """Give new proxies staggered activation times after the latest scheduled one."""
+        low = self.settings.create_delay_min_seconds
+        high = self.settings.create_delay_max_seconds
+        now = utcnow()
+        last = max((p.activate_at for p in existing if p.activate_at), default=None)
+        for proxy in new:
+            at = (
+                now
+                if last is None
+                else max(now, last + timedelta(seconds=random.uniform(low, high)))
+            )
+            proxy.status = "queued"
+            proxy.activate_at = at
+            last = at
 
     def _new_proxy(
         self,
@@ -432,6 +465,16 @@ class ProxyManager:
         async with self._apply_lock:
             async with SessionLocal() as session:
                 rows = list(await session.scalars(select(Proxy).order_by(Proxy.id)))
+                now = utcnow()
+                due = [r for r in rows if r.status == "queued" and _activation(r) <= now]
+                for row in due:
+                    row.status = "pending"
+                if due:
+                    await session.commit()
+                    log.info("Activating %d queued proxies", len(due))
+            waiting = [_activation(r) for r in rows if r.status == "queued"]
+            self._next_activation = min(waiting, default=None)
+            rows = [r for r in rows if r.status != "queued"]
             bindings: list[Binding] = []
             for row in rows:
                 try:
@@ -471,7 +514,7 @@ class ProxyManager:
             query = select(Proxy)
             if ids is not None:
                 query = query.where(Proxy.id.in_(ids))
-            rows = list(await session.scalars(query))
+            rows = [r for r in await session.scalars(query) if r.status != "queued"]
             if only_due:
                 recheck_before = utcnow() - timedelta(seconds=settings.recheck_after_seconds)
                 rows = [r for r in rows if _due(r, recheck_before)]
@@ -648,24 +691,57 @@ class ProxyManager:
                 log.info("Stored server IP for %d existing proxies", changed)
 
     async def run_forever(self) -> None:
+        """Keep Mihomo in sync (and go-live queued proxies on time) and check proxies.
+
+        Two loops, so slow probes of dead tunnels never delay applying or activating proxies.
+        """
+        checks = asyncio.create_task(self._check_loop())
+        try:
+            await self._reconcile_loop()
+        finally:
+            checks.cancel()
+            with suppress(asyncio.CancelledError):
+                await checks
+
+    async def _reconcile_loop(self) -> None:
         interval = self.settings.reconcile_interval_seconds
-        check_every = timedelta(seconds=self.settings.check_interval_seconds)
-        last_full_check = utcnow() - check_every
         while True:
             self._wake.clear()  # before the work, so a wake() during it is not lost
             try:
-                applied = await self.reconcile()
-                if self._applied is not None:
-                    if applied or utcnow() - last_full_check >= check_every:
-                        await self.check()
-                        last_full_check = utcnow()
-                    else:
-                        await self.check(only_due=True)
+                if await self.reconcile():
+                    self._full_check_due = True
+                    self._check_now.set()
             except asyncio.CancelledError:
                 raise
             except Exception:  # keep the loop alive whatever happens
                 log.exception("Reconcile loop iteration failed")
+            timeout = float(interval)
+            if self._next_activation is not None:
+                until = (self._next_activation - utcnow()).total_seconds()
+                timeout = min(timeout, max(0.2, until))
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=interval)
+                await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+            except TimeoutError:
+                pass
+
+    async def _check_loop(self) -> None:
+        check_every = timedelta(seconds=self.settings.check_interval_seconds)
+        last_full_check = utcnow() - check_every
+        while True:
+            self._check_now.clear()
+            try:
+                if self._applied is not None:
+                    if self._full_check_due or utcnow() - last_full_check >= check_every:
+                        self._full_check_due = False
+                        last_full_check = utcnow()
+                        await self.check()
+                    else:
+                        await self.check(only_due=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Check loop iteration failed")
+            try:
+                await asyncio.wait_for(self._check_now.wait(), timeout=_CHECK_TICK_SECONDS)
             except TimeoutError:
                 pass

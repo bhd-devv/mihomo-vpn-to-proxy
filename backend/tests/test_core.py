@@ -406,3 +406,27 @@ async def test_move_nord_prefers_same_city_then_load():
     assert moved.upstream_username.get_secret_value() == "svc"
     assert await manager._move(row, source, {"socks-us1.nordvpn.com", "socks-us2.nordvpn.com"})
     assert (row.server, row.city) == ("socks-us3.nordvpn.com", "Dallas")
+
+
+def test_schedule_staggers_new_proxies():
+    from datetime import timedelta
+
+    from app.services import utcnow
+
+    manager = _manager()
+    new = [_row(manager, wg(20000 + i), status="pending", activate_at=None) for i in range(4)]
+    manager._schedule([], new)
+    times = [p.activate_at for p in new]
+    assert all(p.status == "queued" for p in new)
+    assert abs((times[0] - utcnow()).total_seconds()) < 2  # the first goes live at once
+    gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:], strict=False)]
+    assert all(5 <= g <= 30 for g in gaps)
+    # A later batch queues after the last scheduled proxy.
+    later = [_row(manager, wg(20010), activate_at=None)]
+    manager._schedule(new, later)
+    assert 5 <= (later[0].activate_at - times[-1]).total_seconds() <= 30
+    # Long after the last activation a new proxy starts right away.
+    old = [_row(manager, wg(20020), activate_at=utcnow() - timedelta(hours=1))]
+    fresh = [_row(manager, wg(20021), activate_at=None)]
+    manager._schedule(old, fresh)
+    assert abs((fresh[0].activate_at - utcnow()).total_seconds()) < 2

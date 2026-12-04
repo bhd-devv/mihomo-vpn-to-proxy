@@ -1,5 +1,5 @@
 export type Provider = "surfshark" | "nordvpn";
-export type ProxyStatus = "pending" | "ready" | "failed";
+export type ProxyStatus = "queued" | "pending" | "ready" | "failed";
 
 export type Source = {
   id: string;
@@ -29,6 +29,7 @@ export type ProxyItem = {
   latency_ms: number | null;
   error: string | null;
   checked_at: string | null;
+  activate_at: string | null;
   created_at: string;
 };
 

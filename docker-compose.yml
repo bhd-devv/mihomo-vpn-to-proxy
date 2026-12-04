@@ -44,6 +44,8 @@ services:
       CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-60}
       PROBE_URL: ${PROBE_URL:-https://api.ipify.org}
       PROBE_FALLBACK_URL: ${PROBE_FALLBACK_URL:-https://icanhazip.com}
+      CREATE_DELAY_MIN_SECONDS: ${CREATE_DELAY_MIN_SECONDS:-5}
+      CREATE_DELAY_MAX_SECONDS: ${CREATE_DELAY_MAX_SECONDS:-30}
       MIHOMO_HOST: mihomo
       MIHOMO_RUN_DIR: /run/mihomo
     volumes:

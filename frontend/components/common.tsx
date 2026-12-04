@@ -72,6 +72,14 @@ export function ErrorText({ error }: { error: unknown }) {
   );
 }
 
+export function timeUntil(value: string | null): string {
+  if (!value) return "—";
+  const seconds = Math.round((new Date(value).getTime() - Date.now()) / 1000);
+  if (seconds <= 0) return "запускається…";
+  if (seconds < 60) return `старт через ${seconds} с`;
+  return `старт через ${Math.ceil(seconds / 60)} хв`;
+}
+
 export function timeAgo(value: string | null): string {
   if (!value) return "—";
   const seconds = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 1000));
