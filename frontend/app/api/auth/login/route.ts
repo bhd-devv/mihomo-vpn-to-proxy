@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { SESSION_COOKIE, backendUrl, secureCookies } from "@/lib/session";
+import { SESSION_COOKIE, API_TIMEOUT_MS, backendUrl, secureCookies } from "@/lib/session";
 
 export async function POST(request: Request) {
   let body: unknown;
@@ -15,9 +15,14 @@ export async function POST(request: Request) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       cache: "no-store",
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
-  } catch {
-    return NextResponse.json({ detail: "API is unavailable" }, { status: 502 });
+  } catch (error) {
+    const timedOut = error instanceof DOMException && error.name === "TimeoutError";
+    return NextResponse.json(
+      { detail: timedOut ? "API did not respond in time" : "API is unavailable" },
+      { status: timedOut ? 504 : 502 },
+    );
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {

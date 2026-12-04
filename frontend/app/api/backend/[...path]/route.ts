@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse, type NextRequest } from "next/server";
-import { SESSION_COOKIE, backendUrl } from "@/lib/session";
+import { API_TIMEOUT_MS, SESSION_COOKIE, backendUrl } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -24,9 +24,14 @@ async function forward(
       headers,
       body: ["GET", "HEAD"].includes(request.method) ? undefined : await request.text(),
       cache: "no-store",
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
-  } catch {
-    return NextResponse.json({ detail: "API is unavailable" }, { status: 502 });
+  } catch (error) {
+    const timedOut = error instanceof DOMException && error.name === "TimeoutError";
+    return NextResponse.json(
+      { detail: timedOut ? "API did not respond in time" : "API is unavailable" },
+      { status: timedOut ? 504 : 502 },
+    );
   }
   const result = new NextResponse(response.status === 204 ? null : await response.arrayBuffer(), {
     status: response.status,
