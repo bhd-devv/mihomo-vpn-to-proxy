@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import uuid
+from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv4Interface
 
 import pytest
@@ -21,7 +22,7 @@ from app.mihomo.config import (  # noqa: E402
     binding_to_dict,
     render_config,
 )
-from app.providers import surfshark  # noqa: E402
+from app.providers import nordvpn, surfshark  # noqa: E402
 from app.services import allocate_ports  # noqa: E402
 
 KEY_A = base64.b64encode(bytes(range(1, 33))).decode()
@@ -186,6 +187,71 @@ def test_parse_catalog():
     ]
 
 
+def test_parse_api_merges_gluetun_ips():
+    gluetun = surfshark.SurfsharkSnapshot(
+        datetime(2026, 11, 1, tzinfo=UTC),
+        (
+            surfshark.SurfsharkPeer(
+                "ua-iev.prod.surfshark.com", "Ukraine", "Kyiv", KEY_B, (IPv4Address("5.6.7.8"),)
+            ),
+        ),
+    )
+    generic = [
+        {"connectionName": "ua-iev.prod.surfshark.com", "country": "Ukraine",
+         "location": "Kyiv", "pubKey": KEY_B, "load": 16, "tags": ["p2p"]},
+        {"connectionName": "al-tia.prod.surfshark.com", "country": "Albania",
+         "location": "Tirana", "pubKey": KEY_B, "load": 19, "tags": ["virtual"]},
+        {"connectionName": "xx-mp001.prod.surfshark.com", "country": "X", "pubKey": None},
+        {"connectionName": "evil.example.com", "country": "X", "pubKey": KEY_B},
+    ]
+    static = [{"connectionName": "de-fra-st001.prod.surfshark.com", "country": "Germany",
+               "location": "Frankfurt", "pubKey": KEY_B, "load": 500}]
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    snapshot = surfshark.parse_api([generic, static], gluetun, now)
+    assert snapshot.source == "surfshark" and snapshot.updated_at == now
+    peers = {p.hostname: p for p in snapshot.peers}
+    assert set(peers) == {
+        "ua-iev.prod.surfshark.com",
+        "al-tia.prod.surfshark.com",
+        "de-fra-st001.prod.surfshark.com",
+    }
+    assert peers["ua-iev.prod.surfshark.com"].ips == (IPv4Address("5.6.7.8"),)
+    assert peers["ua-iev.prod.surfshark.com"].load == 16
+    assert peers["al-tia.prod.surfshark.com"].virtual
+    assert peers["al-tia.prod.surfshark.com"].ips == ()
+    assert peers["de-fra-st001.prod.surfshark.com"].load is None  # out of range
+    with pytest.raises(ValueError):
+        surfshark.parse_api([{"not": "a list"}], None, now)
+
+
+def test_parse_nord_api():
+    def row(host, status="online", tech="socks", load=5, country="United States", city="Chicago"):
+        return {
+            "hostname": host, "status": status, "load": load,
+            "technologies": [{"identifier": tech, "pivot": {"status": "online"}}],
+            "locations": [{"country": {"name": country, "city": {"name": city}}}],
+        }
+
+    raw = json.dumps([
+        row("socks-us34.nordvpn.com", load=3),
+        row("socks-us35.nordvpn.com", status="offline"),
+        row("us1234.nordvpn.com"),
+        row("socks-nl1.nordvpn.com", tech="openvpn_udp"),
+        row("socks-se8.nordvpn.com", load=900, country="Sweden", city="Stockholm"),
+        row("evil.example.com"),
+    ]).encode()
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    snapshot = nordvpn.parse_api(raw, now)
+    assert snapshot.source == "nordvpn"
+    assert [(s.hostname, s.country, s.city, s.load) for s in snapshot.servers] == [
+        ("socks-se8.nordvpn.com", "Sweden", "Stockholm", None),
+        ("socks-us34.nordvpn.com", "United States", "Chicago", 3),
+    ]
+    with pytest.raises(ValueError):
+        nordvpn.parse_api(b"[]", now)
+    assert nordvpn.NordCatalog().snapshot.source == "builtin"
+
+
 def test_observation_parsing():
     boot, op = uuid.uuid4(), uuid.uuid4()
     pid = uuid.uuid4()
@@ -213,3 +279,130 @@ def test_retired_connections():
     }
     retired = _get_retired_connections(body, frozenset({f"farm-wg-{keep.hex}"}))
     assert retired == (uuid.UUID(conn),)
+
+
+# ---------------------------------------------------------------- self-healing
+
+
+def _manager():
+    from app.config import get_settings
+    from app.services import ProxyManager
+
+    return ProxyManager(get_settings())
+
+
+def _row(manager, binding, **kw):
+    from app.db import Proxy
+
+    data = dict(
+        id=binding.proxy_id,
+        source_id=uuid.uuid4(),
+        provider="surfshark" if binding.kind == "wireguard" else "nordvpn",
+        name="",
+        server="",
+        endpoint="",
+        country="Ukraine",
+        city="Kyiv",
+        port=binding.listen_port,
+        username="user",
+        password=manager.cipher.encrypt("pass"),
+        binding=manager.cipher.encrypt_json(binding_to_dict(binding)),
+        status="failed",
+        failures=2,
+        moves=0,
+        last_ok_at=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    data.update(kw)
+    return Proxy(**data)
+
+
+def test_record_counts_failures_and_resets_on_success():
+    from app.mihomo.probe import ProbeResult
+    from app.services import _due
+
+    manager = _manager()
+    row = _row(manager, wg(), failures=0, moves=1, last_ok_at=None, status="pending")
+    manager._record(row, ProbeResult(None, None, "Timed out"), outage=False)
+    assert (row.status, row.failures) == ("failed", 1)
+    assert "did not help" in row.error  # it was already moved once
+    manager._record(row, ProbeResult(None, None, "Timed out"), outage=True)
+    assert row.failures == 1 and "not moving" in row.error
+    assert not _due(row, row.checked_at.replace(year=2000))  # re-checked too recently
+    assert _due(row, row.checked_at)
+    manager._record(row, ProbeResult("1.2.3.4", 50, None), outage=False)
+    assert (row.status, row.failures, row.moves, row.error) == ("ready", 0, 0, None)
+    assert row.last_ok_at == row.checked_at
+
+
+async def test_move_surfshark_keeps_login_and_prefers_same_location(monkeypatch):
+    from app.db import Source
+
+    async def no_dns(hostname):
+        return ()
+
+    monkeypatch.setattr(surfshark, "resolve_peer", no_dns)
+    manager = _manager()
+    kyiv = surfshark.SurfsharkPeer(
+        "ua-iev.prod.surfshark.com",
+        "Ukraine",
+        "Kyiv",
+        KEY_B,
+        (IPv4Address("185.1.2.3"), IPv4Address("185.1.2.4")),
+        load=90,
+    )
+    other = surfshark.SurfsharkPeer(
+        "ua-xxx.prod.surfshark.com", "Ukraine", "Lviv", KEY_A, (IPv4Address("185.9.9.9"),), load=1
+    )
+    manager.catalog._snapshot = surfshark.SurfsharkSnapshot(
+        datetime.now(UTC), (kyiv, other), "surfshark"
+    )
+    source = Source(id=uuid.uuid4(), provider="surfshark", name="S", secret="", fingerprint="f")
+    binding = wg(endpoint=IPv4Address("185.1.2.3"))
+    row = _row(
+        manager,
+        binding,
+        source_id=source.id,
+        server=kyiv.hostname,
+        endpoint="185.1.2.3",
+        name="S · ua-iev 185.1.2.3",
+    )
+    assert await manager._move(row, source, {"185.1.2.3"})
+    assert (row.server, row.endpoint, row.status, row.moves) == (kyiv.hostname, "185.1.2.4", "pending", 1)
+    assert row.name == "S · ua-iev 185.1.2.4"
+    moved = binding_from_dict(manager.cipher.decrypt_json(row.binding))
+    assert str(moved.endpoint) == "185.1.2.4"
+    assert moved.listen_port == binding.listen_port
+    assert moved.username.get_secret_value() == "user"
+    # Same location full: the least loaded other location, with its own server key.
+    assert await manager._move(row, source, {"185.1.2.3", "185.1.2.4"})
+    moved = binding_from_dict(manager.cipher.decrypt_json(row.binding))
+    assert (row.server, row.city, moved.public_key.get_secret_value()) == (other.hostname, "Lviv", KEY_A)
+    assert not await manager._move(row, source, {"185.1.2.3", "185.1.2.4", "185.9.9.9"})
+
+
+async def test_move_nord_prefers_same_city_then_load():
+    from app.db import Source
+
+    manager = _manager()
+    servers = (
+        nordvpn.NordServer("socks-us1.nordvpn.com", "United States", "Chicago", load=50),
+        nordvpn.NordServer("socks-us2.nordvpn.com", "United States", "Chicago", load=10),
+        nordvpn.NordServer("socks-us3.nordvpn.com", "United States", "Dallas", load=1),
+    )
+    manager.nord_catalog._snapshot = nordvpn.NordSnapshot(datetime.now(UTC), servers, "nordvpn")
+    source = Source(id=uuid.uuid4(), provider="nordvpn", name="N", secret="", fingerprint="f")
+    row = _row(
+        manager,
+        socks(server="socks-us1.nordvpn.com"),
+        source_id=source.id,
+        server="socks-us1.nordvpn.com",
+        country="United States",
+        city="Chicago",
+    )
+    assert await manager._move(row, source, {"socks-us1.nordvpn.com"})
+    assert row.server == "socks-us2.nordvpn.com"
+    moved = binding_from_dict(manager.cipher.decrypt_json(row.binding))
+    assert moved.server == "socks-us2.nordvpn.com"
+    assert moved.upstream_username.get_secret_value() == "svc"
+    assert await manager._move(row, source, {"socks-us1.nordvpn.com", "socks-us2.nordvpn.com"})
+    assert (row.server, row.city) == ("socks-us3.nordvpn.com", "Dallas")

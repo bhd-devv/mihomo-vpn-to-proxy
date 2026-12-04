@@ -32,8 +32,13 @@ export type ProxyItem = {
   created_at: string;
 };
 
-export type Country = { name: string; servers: number; available: number };
-export type Countries = { provider: Provider; catalog_date: string | null; countries: Country[] };
+export type Country = { name: string; servers: number; available: number; virtual: boolean };
+export type Countries = {
+  provider: Provider;
+  catalog_date: string | null;
+  catalog_source: "surfshark" | "gluetun" | "nordvpn" | "builtin" | null;
+  countries: Country[];
+};
 
 export type Status = {
   mihomo_ready: boolean;

@@ -3,6 +3,7 @@
 import asyncio
 import ssl
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
 
@@ -20,7 +21,34 @@ class ProbeResult:
     error: str | None
 
 
-async def probe(host: str, port: int, username: str, password: str, url: str) -> ProbeResult:
+async def probe(
+    host: str, port: int, username: str, password: str, urls: Sequence[str]
+) -> ProbeResult:
+    """Try each URL through the proxy; the first success wins, else the first error."""
+    first: ProbeResult | None = None
+    for url in urls:
+        result = await _probe_once(host, port, username, password, url)
+        if result.exit_ip is not None:
+            return result
+        first = first or result
+    return first or ProbeResult(None, None, "No probe URL configured")
+
+
+async def internet_available(urls: Sequence[str]) -> bool:
+    """Whether this server itself reaches the probe URLs (no proxy involved)."""
+    for url in urls:
+        try:
+            async with asyncio.timeout(_PROBE_TIMEOUT):
+                async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+                    response = await client.get(url, headers={"Accept": "text/plain"})
+            if response.status_code == 200:
+                return True
+        except (TimeoutError, httpx.HTTPError, OSError):
+            continue
+    return False
+
+
+async def _probe_once(host: str, port: int, username: str, password: str, url: str) -> ProbeResult:
     proxy = httpx.Proxy(f"socks5h://{host}:{port}", auth=(username, password))
     started = time.monotonic()
     try:

@@ -43,11 +43,13 @@ class CountryOut(BaseModel):
     name: str
     servers: int
     available: int
+    virtual: bool = False
 
 
 class CountriesOut(BaseModel):
     provider: Provider
     catalog_date: str | None
+    catalog_source: Literal["surfshark", "gluetun", "nordvpn", "builtin"] | None = None
     countries: list[CountryOut]
 
 

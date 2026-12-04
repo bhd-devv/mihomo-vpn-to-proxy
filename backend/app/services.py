@@ -2,11 +2,12 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from ipaddress import IPv4Address
 
 from pydantic import SecretStr, ValidationError
@@ -24,7 +25,7 @@ from .mihomo.config import (
     binding_from_dict,
     binding_to_dict,
 )
-from .mihomo.probe import probe
+from .mihomo.probe import ProbeResult, internet_available, probe
 from .mihomo.runtime import AppliedState, MihomoRuntime, MihomoUnavailable
 from .providers import nordvpn, surfshark
 
@@ -62,6 +63,11 @@ def allocate_ports(used: Iterable[int], start: int, end: int, count: int) -> lis
     return free
 
 
+def _auto_name(source_name: str, server: str, endpoint: str) -> str:
+    short = server.split(".")[0]
+    return f"{source_name} · {short} {endpoint}" if endpoint else f"{source_name} · {short}"
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:12]
 
@@ -71,6 +77,18 @@ class Country:
     name: str
     servers: int
     available: int
+    virtual: bool = False  # every location in the country is virtual
+
+
+def _due(row: Proxy, recheck_before: datetime) -> bool:
+    """New proxies, and failed ones whose last check is older than the re-check delay."""
+    if row.status == "pending":
+        return True
+    return (
+        row.status == "failed"
+        and row.failures >= 1
+        and (row.checked_at is None or row.checked_at <= recheck_before)
+    )
 
 
 class ProxyManager:
@@ -79,6 +97,7 @@ class ProxyManager:
         self.cipher = Cipher(settings.secret_key.get_secret_value())
         self.runtime = MihomoRuntime(settings.mihomo_run_dir)
         self.catalog = surfshark.SurfsharkCatalog()
+        self.nord_catalog = nordvpn.NordCatalog()
         self._apply_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._applied: AppliedState | None = None
@@ -136,39 +155,40 @@ class ProxyManager:
     ) -> list[Country]:
         # Units a source can hold one proxy on: Surfshark server IPs, Nord SOCKS5 hosts.
         units: list[tuple[str, str]]
+        physical: set[str] = set()
         if provider == "surfshark":
-            units = [
-                (str(ip), peer.country)
-                for peer in self.catalog.require().peers
-                for ip in peer.ips or (peer.hostname,)
-            ]
+            peers = self.catalog.require().peers
+            physical = {p.country for p in peers if not p.virtual}
+            units = [(str(ip), p.country) for p in peers for ip in p.ips or (p.hostname,)]
         elif provider == "nordvpn":
-            units = [(s.hostname, s.country) for s in nordvpn.SERVERS]
+            units = [(s.hostname, s.country) for s in self.nord_catalog.snapshot.servers]
         else:
             raise ServiceError("Unknown provider")
         used: set[str] = set()
         if source_id is not None:
             source = await session.get(Source, source_id)
-            if source is not None and source.provider == "surfshark":
-                # Sources sharing one WireGuard key share its server IPs.
+            if source is not None:
+                # Sources with the same key / credentials share its servers.
                 rows = await session.execute(
                     select(Proxy.endpoint, Proxy.server)
                     .join(Source)
-                    .where(Source.provider == "surfshark", Source.fingerprint == source.fingerprint)
+                    .where(
+                        Source.provider == source.provider,
+                        Source.fingerprint == source.fingerprint,
+                    )
                 )
                 for endpoint, server in rows.tuples():
                     used.update((endpoint, server))
-            elif source is not None:
-                used = set(
-                    await session.scalars(select(Proxy.server).where(Proxy.source_id == source_id))
-                )
         totals: dict[str, list[int]] = {}
         for unit, country in units:
             entry = totals.setdefault(country, [0, 0])
             entry[0] += 1
             if unit not in used:
                 entry[1] += 1
-        return [Country(name, t[0], t[1]) for name, t in sorted(totals.items())]
+        return [
+            Country(name, t[0], t[1], provider == "surfshark" and name not in physical)
+            for name, t in sorted(totals.items())
+        ]
 
     # ------------------------------------------------------------------ proxies
 
@@ -182,7 +202,15 @@ class ProxyManager:
             if source is None:
                 raise ServiceError("Source not found", 404)
             existing = list(await session.scalars(select(Proxy)))
-            used_servers = {p.server for p in existing if p.source_id == source_id}
+            same_credentials = set(
+                await session.scalars(
+                    select(Source.id).where(
+                        Source.provider == source.provider,
+                        Source.fingerprint == source.fingerprint,
+                    )
+                )
+            )
+            used_servers = {p.server for p in existing if p.source_id in same_credentials}
             ports = allocate_ports(
                 (p.port for p in existing),
                 self.settings.port_range_start,
@@ -220,14 +248,11 @@ class ProxyManager:
             binding: Binding = make_binding(proxy_id, port, username, password)
         except (ValidationError, MihomoConfigError) as error:
             raise ServiceError(f"Invalid tunnel parameters for {server}: {error}") from None
-        short = server.split(".")[0]
-        if endpoint:
-            short = f"{short} {endpoint}"
         return Proxy(
             id=proxy_id,
             source_id=source.id,
             provider=source.provider,
-            name=f"{source.name} · {short}",
+            name=_auto_name(source.name, server, endpoint),
             server=server,
             endpoint=endpoint,
             country=country,
@@ -263,7 +288,11 @@ class ProxyManager:
             data = self.cipher.decrypt_json(proxy.binding)
             if data.get("private_key") == params.private_key:
                 used_endpoints.add(str(data.get("endpoint")))
-        peers = [p for p in snapshot.peers if p.country.casefold() == country.casefold()]
+        # Least loaded locations first (load is known when the catalog came from the API).
+        peers = sorted(
+            (p for p in snapshot.peers if p.country.casefold() == country.casefold()),
+            key=lambda p: (p.load is None, p.load or 0, p.hostname),
+        )
         live = await asyncio.gather(*(surfshark.resolve_peer(p.hostname) for p in peers))
         queues = [
             [ip for ip in surfshark.peer_endpoints(peer, ips) if str(ip) not in used_endpoints]
@@ -330,11 +359,15 @@ class ProxyManager:
         count: int,
         ports: list[int],
     ) -> CreateResult:
-        candidates = [
-            s
-            for s in nordvpn.SERVERS
-            if s.country.casefold() == country.casefold() and s.hostname not in used_servers
-        ]
+        # One proxy per SOCKS5 server per set of credentials, least loaded servers first.
+        candidates = sorted(
+            (
+                s
+                for s in self.nord_catalog.snapshot.servers
+                if s.country.casefold() == country.casefold() and s.hostname not in used_servers
+            ),
+            key=lambda s: (s.load is None, s.load or 0, s.hostname),
+        )
         result = CreateResult()
         for server, port in zip(candidates[:count], ports, strict=False):
 
@@ -405,8 +438,11 @@ class ProxyManager:
                     bindings.append(binding_from_dict(self.cipher.decrypt_json(row.binding)))
                 except (ValueError, MihomoConfigError) as error:
                     log.error("Skipping proxy %s with unreadable binding: %s", row.id, error)
+            # Covers the tunnel parameters too, so a proxy moved to another server re-applies.
             fingerprint = hashlib.sha256(
-                ",".join(f"{b.proxy_id}:{b.listen_port}" for b in bindings).encode()
+                json.dumps(
+                    [binding_to_dict(b) for b in bindings], sort_keys=True, default=str
+                ).encode()
             ).hexdigest()
             if fingerprint == self._applied_fingerprint and await self.runtime.is_current(
                 self._applied
@@ -425,44 +461,175 @@ class ProxyManager:
             log.info("Mihomo applied %d proxies", len(bindings))
             return True
 
-    async def check(
-        self, ids: Sequence[uuid.UUID] | None = None, only_pending: bool = False
-    ) -> None:
+    async def check(self, ids: Sequence[uuid.UUID] | None = None, only_due: bool = False) -> None:
+        """Probe proxies; move ones that stopped working to another server.
+
+        `only_due` limits the run to new proxies and failed ones waiting for a quick re-check.
+        """
+        settings = self.settings
         async with SessionLocal() as session:
             query = select(Proxy)
             if ids is not None:
                 query = query.where(Proxy.id.in_(ids))
-            if only_pending:
-                query = query.where(Proxy.status == "pending")
             rows = list(await session.scalars(query))
-            await asyncio.gather(*(self._check_one(row) for row in rows))
+            if only_due:
+                recheck_before = utcnow() - timedelta(seconds=settings.recheck_after_seconds)
+                rows = [r for r in rows if _due(r, recheck_before)]
+            if not rows:
+                return
+            results = await asyncio.gather(*(self._probe_row(row) for row in rows))
+            failed = [r for r, res in zip(rows, results, strict=True) if res and not res.exit_ip]
+            # Nothing works at all: the problem is on our side, not at the VPN servers.
+            outage = bool(failed) and (
+                (len(rows) >= 3 and len(failed) == len(rows))
+                or not await internet_available(self._probe_urls())
+            )
+            for row, result in zip(rows, results, strict=True):
+                if result is not None:
+                    self._record(row, result, outage)
+            movable = [
+                r
+                for r in failed
+                if not outage
+                and r.failures >= settings.failures_before_move
+                and r.last_ok_at is not None
+                and r.moves < settings.max_moves
+            ]
+            moved = await self._move_all(session, movable) if movable else 0
             await session.commit()
+        if moved:
+            self.wake()
 
-    async def _check_one(self, row: Proxy) -> None:
+    def _probe_urls(self) -> list[str]:
+        urls = [self.settings.probe_url, self.settings.probe_fallback_url]
+        return [u for u in dict.fromkeys(urls) if u]
+
+    async def _probe_row(self, row: Proxy) -> ProbeResult | None:
         async with self._probe_semaphore:
             if self._applied is None:
                 row.status = "pending" if row.status == "pending" else "failed"
                 row.error = f"Mihomo is not ready: {self.mihomo_error or 'starting'}"
                 row.checked_at = utcnow()
-                return
-            result = await probe(
+                return None
+            return await probe(
                 self.settings.mihomo_host,
                 row.port,
                 row.username,
                 self.password(row),
-                self.settings.probe_url,
+                self._probe_urls(),
             )
+
+    def _record(self, row: Proxy, result: ProbeResult, outage: bool) -> None:
         row.checked_at = utcnow()
         row.latency_ms = result.latency_ms
         if result.exit_ip is not None:
             row.status = "ready"
             row.exit_ip = result.exit_ip
             row.error = None
+            row.failures = 0
+            row.moves = 0
+            row.last_ok_at = row.checked_at
+            return
+        row.status = "failed"
+        if outage:
+            row.error = (
+                f"{result.error}. The server itself has no internet access or Mihomo is down; "
+                "not moving proxies."
+            )
+            return
+        row.failures += 1
+        row.error = result.error
+        if result.latency_ms is None:
+            hint = _FAILURE_HINT.get(row.provider, "")
+            if row.moves:
+                hint = f"Moving to another server did not help. {hint}"
+            row.error = f"{result.error}. {hint}".strip()
+
+    async def _move_all(self, session: AsyncSession, rows: Sequence[Proxy]) -> int:
+        async with self._apply_lock:
+            sources = {s.id: s for s in await session.scalars(select(Source))}
+            everything = list(await session.scalars(select(Proxy)))
+            moved = 0
+            for row in rows:
+                source = sources.get(row.source_id)
+                if source is None:
+                    continue
+                same = {
+                    s.id
+                    for s in sources.values()
+                    if s.provider == source.provider and s.fingerprint == source.fingerprint
+                }
+                taken = {p.endpoint or p.server for p in everything if p.source_id in same}
+                old = f"{row.server} {row.endpoint}".strip()
+                if await self._move(row, source, taken):
+                    moved += 1
+                    log.info(
+                        "Proxy %s moved from %s to %s %s", row.id, old, row.server, row.endpoint
+                    )
+                else:
+                    row.moves = self.settings.max_moves  # nowhere to go: stop trying
+                    row.error = f"{row.error} No other free server in {row.country}."
+            return moved
+
+    async def _move(self, row: Proxy, source: Source, taken: set[str]) -> bool:
+        """Point the proxy at another server of the same country; port and login stay."""
+        binding = binding_from_dict(self.cipher.decrypt_json(row.binding))
+        old_name = _auto_name(source.name, row.server, row.endpoint)
+        if isinstance(binding, WireguardBinding):
+            target = await self._next_surfshark(row, taken)
+            if target is None:
+                return False
+            peer, ip = target
+            update = {"endpoint": ip, "public_key": SecretStr(peer.public_key)}
+            server, endpoint, city = peer.hostname, str(ip), peer.city
         else:
-            row.status = "failed"
-            row.error = result.error
-            if result.exit_ip is None and result.latency_ms is None:
-                row.error = f"{result.error}. {_FAILURE_HINT.get(row.provider, '')}".strip()
+            nord = self._next_nord(row, taken)
+            if nord is None:
+                return False
+            update = {"server": nord.hostname, "server_port": nord.port}
+            server, endpoint, city = nord.hostname, "", nord.city
+        try:
+            moved = binding_from_dict(binding_to_dict(binding.model_copy(update=update)))
+        except (ValidationError, MihomoConfigError, ValueError) as error:
+            log.warning("Cannot move proxy %s to %s: %s", row.id, server, error)
+            return False
+        if row.name == old_name:
+            row.name = _auto_name(source.name, server, endpoint)
+        row.binding = self.cipher.encrypt_json(binding_to_dict(moved))
+        row.server, row.endpoint, row.city = server, endpoint, city
+        row.status = "pending"
+        row.failures = 0
+        row.moves += 1
+        row.exit_ip = None
+        row.error = None
+        return True
+
+    async def _next_surfshark(
+        self, row: Proxy, taken: set[str]
+    ) -> tuple[surfshark.SurfsharkPeer, IPv4Address] | None:
+        snapshot = self.catalog.snapshot
+        if snapshot is None:
+            return None
+        # Same location first (another server behind it), then the least loaded others.
+        peers = sorted(
+            (p for p in snapshot.peers if p.country.casefold() == row.country.casefold()),
+            key=lambda p: (p.hostname != row.server, p.load is None, p.load or 0, p.hostname),
+        )
+        for peer in peers:
+            live = await surfshark.resolve_peer(peer.hostname)
+            for ip in surfshark.peer_endpoints(peer, live):
+                if str(ip) not in taken:
+                    return peer, ip
+        return None
+
+    def _next_nord(self, row: Proxy, taken: set[str]) -> nordvpn.NordServer | None:
+        candidates = [
+            s
+            for s in self.nord_catalog.snapshot.servers
+            if s.country.casefold() == row.country.casefold() and s.hostname not in taken
+        ]
+        candidates.sort(key=lambda s: (s.city != row.city, s.load is None, s.load or 0, s.hostname))
+        return candidates[0] if candidates else None
 
     async def backfill_endpoints(self) -> None:
         """Fill `endpoint` for Surfshark proxies created before it was stored."""
@@ -485,6 +652,7 @@ class ProxyManager:
         check_every = timedelta(seconds=self.settings.check_interval_seconds)
         last_full_check = utcnow() - check_every
         while True:
+            self._wake.clear()  # before the work, so a wake() during it is not lost
             try:
                 applied = await self.reconcile()
                 if self._applied is not None:
@@ -492,12 +660,11 @@ class ProxyManager:
                         await self.check()
                         last_full_check = utcnow()
                     else:
-                        await self.check(only_pending=True)
+                        await self.check(only_due=True)
             except asyncio.CancelledError:
                 raise
             except Exception:  # keep the loop alive whatever happens
                 log.exception("Reconcile loop iteration failed")
-            self._wake.clear()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=interval)
             except TimeoutError:

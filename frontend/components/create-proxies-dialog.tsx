@@ -18,6 +18,13 @@ import { PROVIDER_LABEL, api, type Countries, type Source } from "@/lib/api";
 
 type Result = { created: string[]; failed: string[] };
 
+const CATALOG_LABEL = {
+  surfshark: "Сервери з API Surfshark, оновлено",
+  gluetun: "API Surfshark недоступне, каталог gluetun від",
+  nordvpn: "Сервери з API NordVPN, оновлено",
+  builtin: "",
+} as const;
+
 export function CreateProxiesDialog({
   open,
   onOpenChange,
@@ -119,13 +126,20 @@ export function CreateProxiesDialog({
             >
               {options?.map((c) => (
                 <option key={c.name} value={c.name} disabled={c.available === 0}>
-                  {c.name} — вільно {c.available} з {c.servers}
+                  {c.name}
+                  {c.virtual ? " (віртуальна)" : ""} — вільно {c.available} з {c.servers}
                 </option>
               ))}
             </Select>
             {countries.isLoading && <p className="text-xs text-dim">Завантаження серверів…</p>}
             {countries.data?.catalog_date && (
-              <p className="text-xs text-dim">Каталог серверів від {countries.data.catalog_date}</p>
+              <p className="text-xs text-dim">
+                {countries.data.catalog_source === "builtin"
+                  ? "API NordVPN недоступне, використовуються загальні адреси *.socks.nordhold.net"
+                  : `${CATALOG_LABEL[countries.data.catalog_source ?? "gluetun"]} ${new Date(
+                      countries.data.catalog_date,
+                    ).toLocaleString("uk-UA")}`}
+              </p>
             )}
             <ErrorText error={countries.error} />
           </div>

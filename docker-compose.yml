@@ -41,8 +41,9 @@ services:
       PROXY_HOST: ${PROXY_HOST:-mihomo-proxy}
       PORT_RANGE_START: ${PORT_RANGE_START:-20000}
       PORT_RANGE_END: ${PORT_RANGE_END:-20999}
-      CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-300}
+      CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-60}
       PROBE_URL: ${PROBE_URL:-https://api.ipify.org}
+      PROBE_FALLBACK_URL: ${PROBE_FALLBACK_URL:-https://icanhazip.com}
       MIHOMO_HOST: mihomo
       MIHOMO_RUN_DIR: /run/mihomo
     volumes:

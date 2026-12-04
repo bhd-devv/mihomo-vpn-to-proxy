@@ -37,7 +37,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 async def lifespan(app: FastAPI):
     manager = ProxyManager(get_settings())
     app.state.manager = manager
-    await manager.catalog.load()
+    await asyncio.gather(manager.catalog.load(), manager.nord_catalog.load())
     await manager.backfill_endpoints()
     loop = asyncio.create_task(manager.run_forever())
     catalog_retry = asyncio.create_task(_retry_catalog(manager))
@@ -52,8 +52,9 @@ async def lifespan(app: FastAPI):
 
 async def _retry_catalog(manager: ProxyManager) -> None:
     while True:
-        await asyncio.sleep(60 if manager.catalog.snapshot is None else 6 * 3600)
-        await manager.catalog.load()
+        loaded = manager.catalog.snapshot is not None and manager.nord_catalog.loaded
+        await asyncio.sleep(3600 if loaded else 60)
+        await asyncio.gather(manager.catalog.load(), manager.nord_catalog.load())
 
 
 app = FastAPI(title="VPN Proxy Manager", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -160,11 +161,17 @@ async def countries(
     source_id: uuid.UUID | None = None,
 ) -> CountriesOut:
     rows = await manager.countries(session, provider, source_id)
-    snapshot = manager.catalog.snapshot if provider == "surfshark" else None
+    snapshot = (
+        manager.catalog.snapshot if provider == "surfshark" else manager.nord_catalog.snapshot
+    )
     return CountriesOut(
         provider=provider,
-        catalog_date=snapshot.date.isoformat() if snapshot else None,
-        countries=[CountryOut(name=c.name, servers=c.servers, available=c.available) for c in rows],
+        catalog_date=snapshot.updated_at.isoformat() if snapshot else None,
+        catalog_source=snapshot.source if snapshot else None,
+        countries=[
+            CountryOut(name=c.name, servers=c.servers, available=c.available, virtual=c.virtual)
+            for c in rows
+        ],
     )
 
 

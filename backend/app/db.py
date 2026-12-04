@@ -59,6 +59,10 @@ class Proxy(Base):
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Self-healing: failed checks in a row, moves to another server since it last worked.
+    failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    moves: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_ok_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     source: Mapped[Source] = relationship(back_populates="proxies")

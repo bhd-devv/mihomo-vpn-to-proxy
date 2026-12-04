@@ -1,8 +1,9 @@
 """Surfshark WireGuard: source parsing, server catalog and peer resolution.
 
 Ported from jrd-tg-farm (TF-17). A source is either a client private key registered in the
-Surfshark dashboard, or a full WireGuard `.conf` downloaded from it. Servers come from the
-public gluetun catalog (with every server IP behind each location), reloaded periodically.
+Surfshark dashboard, or a full WireGuard `.conf` downloaded from it. Locations and server keys
+come from the live Surfshark API; the IPs behind each location come from the public gluetun
+catalog plus live DNS. If the Surfshark API is down, the gluetun catalog is used as a whole.
 """
 
 import asyncio
@@ -13,7 +14,7 @@ import re
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from ipaddress import (
     IPv4Address,
     IPv4Interface,
@@ -33,6 +34,13 @@ from ..mihomo.config import valid_wireguard_key
 
 log = logging.getLogger(__name__)
 
+# Live server list Surfshark's own apps use: locations, server public keys, load, tags.
+API_URLS = (
+    "https://api.surfshark.com/v4/server/clusters/generic",
+    "https://api.surfshark.com/v4/server/clusters/static",
+)
+# Community catalog (updated every few months): the only source of the server IPs behind
+# each location, and the fallback when the Surfshark API is unavailable.
 CATALOG_URL = (
     "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/surfshark.json"
 )
@@ -279,6 +287,8 @@ class SurfsharkPeer:
     # Servers behind the location hostname. One WireGuard key may hold one session per
     # server IP, so each IP can carry its own proxy.
     ips: tuple[IPv4Address, ...] = ()
+    virtual: bool = False  # server is elsewhere; the IP is registered in `country`
+    load: int | None = None  # percent, from the Surfshark API
 
 
 def _public_ipv4s(values: object) -> tuple[IPv4Address, ...]:
@@ -297,8 +307,9 @@ def _public_ipv4s(values: object) -> tuple[IPv4Address, ...]:
 
 @dataclass(frozen=True, slots=True)
 class SurfsharkSnapshot:
-    date: date
+    updated_at: datetime
     peers: tuple[SurfsharkPeer, ...]
+    source: str = "gluetun"  # "surfshark" (live API) or "gluetun" (fallback catalog)
 
 
 def parse_catalog(raw: bytes) -> SurfsharkSnapshot:
@@ -335,12 +346,56 @@ def parse_catalog(raw: bytes) -> SurfsharkSnapshot:
         )
     if not peers:
         raise ValueError("Surfshark catalog has no WireGuard servers")
-    snapshot_date = (
-        datetime.fromtimestamp(timestamp, UTC).date()
+    updated_at = (
+        datetime.fromtimestamp(timestamp, UTC)
         if isinstance(timestamp, int) and timestamp > 0
-        else datetime.now(UTC).date()
+        else datetime.now(UTC)
     )
-    return SurfsharkSnapshot(snapshot_date, tuple(peers[h] for h in sorted(peers)))
+    return SurfsharkSnapshot(updated_at, tuple(peers[h] for h in sorted(peers)))
+
+
+def parse_api(
+    clusters: Sequence[object], fallback: SurfsharkSnapshot | None, now: datetime
+) -> SurfsharkSnapshot:
+    """Build the catalog from Surfshark API cluster lists, taking server IPs from `fallback`."""
+    known_ips = {p.hostname: p.ips for p in fallback.peers} if fallback else {}
+    peers: dict[str, SurfsharkPeer] = {}
+    for rows in clusters:
+        if not isinstance(rows, list):
+            raise ValueError("Invalid Surfshark API response")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            host, country, city, key = (
+                row.get("connectionName"),
+                row.get("country"),
+                row.get("location", ""),
+                row.get("pubKey"),
+            )
+            if not (isinstance(host, str) and isinstance(country, str) and isinstance(key, str)):
+                continue
+            normalized = normalize_hostname(host)
+            if (
+                normalized is None
+                or normalized in peers
+                or not country.strip()
+                or not valid_wireguard_key(key)
+            ):
+                continue
+            tags = row.get("tags")
+            load = row.get("load")
+            peers[normalized] = SurfsharkPeer(
+                normalized,
+                country.strip(),
+                str(city or "").strip(),
+                key,
+                known_ips.get(normalized, ()),
+                virtual=isinstance(tags, list) and "virtual" in tags,
+                load=load if isinstance(load, int) and 0 <= load <= 100 else None,
+            )
+    if not peers:
+        raise ValueError("Surfshark API returned no WireGuard servers")
+    return SurfsharkSnapshot(now, tuple(peers[h] for h in sorted(peers)), "surfshark")
 
 
 class SurfsharkCatalog:
@@ -357,17 +412,52 @@ class SurfsharkCatalog:
         return self._snapshot
 
     async def load(self) -> None:
-        try:
-            async with httpx.AsyncClient(
-                timeout=_CATALOG_TIMEOUT, follow_redirects=False, trust_env=False
-            ) as client:
-                response = await client.get(CATALOG_URL)
-            if response.status_code != 200 or len(response.content) > _MAX_CATALOG_BYTES:
-                raise ValueError(f"Unexpected catalog response {response.status_code}")
-            self._snapshot = parse_catalog(response.content)
-            log.info("Surfshark catalog loaded: %d servers", len(self._snapshot.peers))
-        except (httpx.HTTPError, ValueError, OSError) as error:
-            log.warning("Surfshark catalog unavailable: %s", error)
+        async with httpx.AsyncClient(
+            timeout=_CATALOG_TIMEOUT, follow_redirects=False, trust_env=False
+        ) as client:
+            fallback, *clusters = await asyncio.gather(
+                _fetch(client, CATALOG_URL), *(_fetch(client, url) for url in API_URLS)
+            )
+        community: SurfsharkSnapshot | None = None
+        if fallback is not None:
+            try:
+                community = parse_catalog(fallback)
+            except ValueError as error:
+                log.warning("gluetun Surfshark catalog unusable: %s", error)
+        snapshot: SurfsharkSnapshot | None = None
+        if all(raw is not None for raw in clusters):
+            try:
+                snapshot = parse_api(
+                    [json.loads(raw) for raw in clusters if raw is not None],
+                    community,
+                    datetime.now(UTC),
+                )
+            except ValueError as error:  # includes JSONDecodeError
+                log.warning("Surfshark API response unusable: %s", error)
+        snapshot = snapshot or community
+        if snapshot is None:
+            log.warning("Surfshark catalog unavailable, keeping the previous one")
+            return
+        self._snapshot = snapshot
+        with_ips = sum(1 for p in snapshot.peers if p.ips)
+        log.info(
+            "Surfshark catalog loaded from %s: %d servers (%d with known IPs)",
+            snapshot.source,
+            len(snapshot.peers),
+            with_ips,
+        )
+
+
+async def _fetch(client: httpx.AsyncClient, url: str) -> bytes | None:
+    try:
+        response = await client.get(url)
+    except httpx.HTTPError as error:
+        log.warning("Fetching %s failed: %s", url, error)
+        return None
+    if response.status_code != 200 or len(response.content) > _MAX_CATALOG_BYTES:
+        log.warning("Fetching %s failed: HTTP %d", url, response.status_code)
+        return None
+    return response.content
 
 
 async def resolve_peer(hostname: str) -> tuple[IPv4Address, ...]:

@@ -21,8 +21,15 @@ class Settings(BaseSettings):
     port_range_start: int = Field(default=20000, ge=1024, le=65535)
     port_range_end: int = Field(default=20999, ge=1024, le=65535)
 
+    # A proxy counts as dead only if neither URL answers through it.
     probe_url: str = "https://api.ipify.org"
-    check_interval_seconds: int = Field(default=300, ge=30)
+    probe_fallback_url: str = "https://icanhazip.com"
+    check_interval_seconds: int = Field(default=60, ge=15)
+    # A failed proxy is re-checked this soon; after `failures_before_move` failures in a row a
+    # proxy that worked before moves to another server, at most `max_moves` times in a row.
+    recheck_after_seconds: int = Field(default=20, ge=5)
+    failures_before_move: int = Field(default=2, ge=1)
+    max_moves: int = Field(default=2, ge=0)
     reconcile_interval_seconds: int = Field(default=10, ge=2)
 
     @model_validator(mode="after")
