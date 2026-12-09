@@ -482,3 +482,16 @@ def test_outage_reported_once_until_it_ends():
     alive = [ProbeResult("1.2.3.4", 50, None)]
     assert [e.kind for e in manager._outage_events(alive, False, 1)] == ["outage_over"]
     assert manager._outage_events(alive, False, 1) == []
+
+
+def test_port_range_is_capped_at_50() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    base = dict(admin_username="a", admin_password="b", secret_key="x" * 32)
+    ok = Settings(**base, port_range_start=20000, port_range_end=20049)
+    assert ok.port_range_end - ok.port_range_start + 1 == 50
+    with pytest.raises(ValidationError, match="at most 50"):
+        Settings(**base, port_range_start=20000, port_range_end=20050)

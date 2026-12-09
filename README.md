@@ -32,7 +32,24 @@ socks5://USER:PASS@mihomo-proxy:20000
 http://USER:PASS@mihomo-proxy:20000
 ```
 
-Рядки можна скопіювати або експортувати в UI. Порти на хост **не** публікуються.
+Рядки можна скопіювати або експортувати в UI.
+
+### Доступ із локальної мережі
+
+Порти `PORT_RANGE_START`–`PORT_RANGE_END` (за замовчуванням `20000-20049`, 50 проксі)
+публікуються на хості за адресою `PROXY_BIND_IP` (за замовчуванням `0.0.0.0`). З інших
+машин у LAN (наприклад, Camoufox Profile Manager) підключайтеся так:
+
+```
+socks5://USER:PASS@<IP-сервера-в-LAN>:20000
+http://USER:PASS@<IP-сервера-в-LAN>:20000
+```
+
+Docker публікує порти в обхід UFW. Якщо сервер має публічну IP, вкажіть у `PROXY_BIND_IP`
+його LAN-адресу (наприклад `192.168.1.10`), інакше проксі будуть видні з інтернету
+(лише з паролем, але все одно). `127.0.0.1` — доступ лише з самого сервера.
+Діапазон обмежено 50 портами, тобто не більше 50 проксі: якщо `PORT_RANGE_END - PORT_RANGE_START + 1 > 50`,
+API не стартує з відповідною помилкою.
 Якщо застосунок-споживач у Coolify не бачить `mihomo-proxy`, увімкніть у ньому
 *Connect To Predefined Network* або додайте йому зовнішню мережу `coolify`.
 
@@ -43,7 +60,7 @@ http://USER:PASS@mihomo-proxy:20000
    - `ADMIN_USERNAME`, `ADMIN_PASSWORD`: вхід у дашборд;
    - `SECRET_KEY`: `openssl rand -hex 32`. **Не змінюйте його після запуску**: збережені креди стануть нечитабельними;
    - `POSTGRES_PASSWORD`;
-   - за потреби `PROXY_NETWORK`, `PROXY_HOST`, `PORT_RANGE_START`, `PORT_RANGE_END`.
+   - за потреби `PROXY_NETWORK`, `PROXY_HOST`, `PORT_RANGE_START`, `PORT_RANGE_END`, `PROXY_BIND_IP`.
 3. **Domains**: вкажіть домен лише для сервісу `web`, наприклад `https://vpn.example.com:3000`
    (`:3000` — це порт контейнера для проксі Coolify).
 4. Deploy. Перша збірка компілює Mihomo з вихідного коду й триває кілька хвилин.

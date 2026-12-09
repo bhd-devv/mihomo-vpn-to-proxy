@@ -1,5 +1,10 @@
 # VPN Proxy Manager — single compose for Coolify (Docker Compose build pack).
-# Assign your domain in Coolify to the `web` service (port 3000). Nothing else is exposed.
+# Assign your domain in Coolify to the `web` service (port 3000).
+#
+# The proxy ports PORT_RANGE_START..PORT_RANGE_END (default 20000-20049, 50 proxies) are
+# also published on the host at ${PROXY_BIND_IP} (default 0.0.0.0) so machines on the LAN
+# can use them at <server-ip>:<port>. Docker bypasses UFW: on a server with a public IP set
+# PROXY_BIND_IP to its LAN address, or 127.0.0.1 for the server itself only.
 #
 # Proxies are reachable by other containers attached to the external network
 # ${PROXY_NETWORK} (default: `coolify`, which exists on every Coolify server) at
@@ -42,7 +47,7 @@ services:
       SECRET_KEY: ${SECRET_KEY:?}
       PROXY_HOST: ${PROXY_HOST:-mihomo-proxy}
       PORT_RANGE_START: ${PORT_RANGE_START:-20000}
-      PORT_RANGE_END: ${PORT_RANGE_END:-20999}
+      PORT_RANGE_END: ${PORT_RANGE_END:-20049}
       CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-60}
       PROBE_URL: ${PROBE_URL:-https://api.ipify.org}
       PROBE_FALLBACK_URL: ${PROBE_FALLBACK_URL:-https://icanhazip.com}
@@ -75,6 +80,9 @@ services:
   mihomo:
     build: ./mihomo
     restart: unless-stopped
+    # Docker adds one rule per published port: keep the range small (50 by default).
+    ports:
+      - "${PROXY_BIND_IP:-0.0.0.0}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}"
     volumes:
       - mihomo-run:/run/mihomo
     networks:

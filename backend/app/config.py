@@ -3,6 +3,9 @@ from functools import lru_cache
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Hard cap on proxies: one port each, and every port is published on the host.
+MAX_PROXIES = 50
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -19,7 +22,7 @@ class Settings(BaseSettings):
     mihomo_host: str = "mihomo"  # how the API reaches listeners for probes
     proxy_host: str = "mihomo-proxy"  # how other containers reach the proxies
     port_range_start: int = Field(default=20000, ge=1024, le=65535)
-    port_range_end: int = Field(default=20999, ge=1024, le=65535)
+    port_range_end: int = Field(default=20049, ge=1024, le=65535)
 
     # A proxy counts as dead only if neither URL answers through it.
     probe_url: str = "https://api.ipify.org"
@@ -40,6 +43,11 @@ class Settings(BaseSettings):
     def _check_range(self) -> "Settings":
         if self.port_range_end < self.port_range_start:
             raise ValueError("PORT_RANGE_END must be >= PORT_RANGE_START")
+        if self.port_range_end - self.port_range_start + 1 > MAX_PROXIES:
+            raise ValueError(
+                f"PORT_RANGE_START..PORT_RANGE_END allows at most {MAX_PROXIES} ports "
+                f"(e.g. 20000..{20000 + MAX_PROXIES - 1})"
+            )
         if self.create_delay_max_seconds < self.create_delay_min_seconds:
             raise ValueError("CREATE_DELAY_MAX_SECONDS must be >= CREATE_DELAY_MIN_SECONDS")
         return self
