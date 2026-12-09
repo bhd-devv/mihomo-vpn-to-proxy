@@ -2,9 +2,9 @@
 # Assign your domain in Coolify to the `web` service (port 3000).
 #
 # The proxy ports PORT_RANGE_START..PORT_RANGE_END (default 20000-20049, 50 proxies) are
-# also published on the host at ${PROXY_BIND_IP} (default 0.0.0.0) so machines on the LAN
-# can use them at <server-ip>:<port>. Docker bypasses UFW: on a server with a public IP set
-# PROXY_BIND_IP to its LAN address, or 127.0.0.1 for the server itself only.
+# also published on the host at ${PROXY_BIND_IP}, default 127.0.0.1: only the server itself
+# (e.g. Camoufox Profile Manager running on it) can use them at 127.0.0.1:<port>.
+# Do not use 0.0.0.0 on a server with a public IP: Docker bypasses UFW.
 #
 # Proxies are reachable by other containers attached to the external network
 # ${PROXY_NETWORK} (default: `coolify`, which exists on every Coolify server) at
@@ -82,7 +82,7 @@ services:
     restart: unless-stopped
     # Docker adds one rule per published port: keep the range small (50 by default).
     ports:
-      - "${PROXY_BIND_IP:-0.0.0.0}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}"
+      - "${PROXY_BIND_IP:-127.0.0.1}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}:${PORT_RANGE_START:-20000}-${PORT_RANGE_END:-20049}"
     volumes:
       - mihomo-run:/run/mihomo
     networks:
