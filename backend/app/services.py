@@ -134,6 +134,11 @@ class ProxyManager:
         self._check_now = asyncio.Event()
         self._full_check_due = False
         self._outage = False  # reported once when it starts and once when it ends
+        # Proxies the current Mihomo boot may run. After Mihomo starts empty the rest are
+        # added one by one (`_restore_at` is when the next one goes in).
+        self._live: set[uuid.UUID] = set()
+        self._live_boot: uuid.UUID | None = None
+        self._restore_at: datetime | None = None
 
     # ------------------------------------------------------------------ sources
 
@@ -580,14 +585,25 @@ class ProxyManager:
                     await session.commit()
                     log.info("Activating %d queued proxies", len(due))
             waiting = [_activation(r) for r in rows if r.status == "queued"]
-            self._next_activation = min(waiting, default=None)
             rows = [r for r in rows if r.status != "queued"]
-            bindings: list[Binding] = []
-            for row in rows:
+            decoded: dict[uuid.UUID, Binding] = {}
+            for row in sorted(rows, key=_port):
                 try:
-                    bindings.append(binding_from_dict(self.cipher.decrypt_json(row.binding)))
+                    decoded[row.id] = binding_from_dict(self.cipher.decrypt_json(row.binding))
                 except (ValueError, MihomoConfigError) as error:
                     log.error("Skipping proxy %s with unreadable binding: %s", row.id, error)
+            try:
+                live = await self._live_set(decoded, {r.id for r in due}, now)
+            except MihomoUnavailable as error:
+                self._applied = None
+                self._applied_fingerprint = None
+                self.mihomo_error = str(error)
+                log.warning("Mihomo is not available: %s", error)
+                return False
+            if self._restore_at is not None:
+                waiting.append(self._restore_at)
+            self._next_activation = min(waiting, default=None)
+            bindings = [b for pid, b in decoded.items() if pid in live]
             # Covers the tunnel parameters too, so a proxy moved to another server re-applies.
             fingerprint = hashlib.sha256(
                 json.dumps(
@@ -611,6 +627,37 @@ class ProxyManager:
             log.info("Mihomo applied %d proxies", len(bindings))
             return True
 
+    async def _live_set(
+        self, decoded: dict[uuid.UUID, Binding], activated: set[uuid.UUID], now: datetime
+    ) -> set[uuid.UUID]:
+        """Which proxies go into Mihomo now; after a Mihomo start, existing ones come back
+        one by one with a random pause, like new proxies are activated."""
+        boot = self.runtime.boot_id()
+        if boot != self._live_boot:
+            # A new Mihomo (or a fresh API): keep whatever it already runs, restore the rest.
+            running = await self.runtime.running_outbounds(boot)
+            self._live = {pid for pid, b in decoded.items() if b.outbound_name in running}
+            self._live_boot = boot
+            self._restore_at = now
+            missing = len(decoded) - len(self._live)
+            if missing:
+                log.info("Mihomo started: restoring %d proxies one by one", missing)
+        # Just activated (new, already staggered) proxies go in at once.
+        self._live = {pid for pid in self._live | activated if pid in decoded}
+        restoring = [pid for pid in decoded if pid not in self._live]
+        if restoring and self._restore_at is not None and now >= self._restore_at:
+            self._live.add(restoring.pop(0))
+            log.info("Restored a proxy, %d left", len(restoring))
+            self._restore_at = now + timedelta(
+                seconds=random.uniform(
+                    self.settings.restore_delay_min_seconds,
+                    self.settings.restore_delay_max_seconds,
+                )
+            )
+        if not restoring:
+            self._restore_at = None
+        return self._live
+
     async def check(self, ids: Sequence[uuid.UUID] | None = None, only_due: bool = False) -> None:
         """Probe proxies; move ones that stopped working to another server.
 
@@ -621,7 +668,12 @@ class ProxyManager:
             query = select(Proxy)
             if ids is not None:
                 query = query.where(Proxy.id.in_(ids))
-            rows = [r for r in await session.scalars(query) if r.status != "queued"]
+            # Proxies still waiting to be restored into Mihomo are not checked yet.
+            rows = [
+                r
+                for r in await session.scalars(query)
+                if r.status != "queued" and (self._live_boot is None or r.id in self._live)
+            ]
             if only_due:
                 recheck_before = utcnow() - timedelta(seconds=settings.recheck_after_seconds)
                 rows = [r for r in rows if _due(r, recheck_before)]

@@ -62,6 +62,17 @@ class MihomoRuntime:
             return False
         return observed.boot_id == boot and observed.operation_id == state.operation_id
 
+    async def running_outbounds(self, boot: UUID) -> frozenset[str]:
+        """Outbounds the Mihomo of this boot already runs (none right after it starts)."""
+        try:
+            async with self._client(boot) as client:
+                observed = await client.observe()
+        except MihomoClientError as error:
+            raise MihomoUnavailable(f"Cannot read Mihomo state: {error}") from None
+        if observed.boot_id != boot:
+            raise MihomoUnavailable("Mihomo restarted while reading its state")
+        return observed.outbound_names
+
     async def apply(self, bindings: Sequence[Binding]) -> AppliedState:
         boot = self.boot_id()
         operation = uuid4()

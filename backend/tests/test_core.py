@@ -623,3 +623,53 @@ async def test_move_nordlynx_prefers_same_city():
     assert moved.listen_port == binding.listen_port
     assert await manager._move(row, source, {"185.1.1.1", "185.1.1.2"})
     assert (row.server, row.city) == ("de3.nordvpn.com", "Berlin")
+
+
+class _FakeRuntime:
+    def __init__(self, boot, running=frozenset()):
+        self.boot, self.running = boot, running
+
+    def boot_id(self):
+        return self.boot
+
+    async def running_outbounds(self, boot):
+        return self.running
+
+
+async def test_restore_after_mihomo_start_is_one_by_one():
+    from datetime import timedelta
+
+    manager = _manager()
+    manager.runtime = _FakeRuntime(uuid.uuid4())
+    decoded = {b.proxy_id: b for b in (wg(20000 + i) for i in range(3))}
+    ids = list(decoded)
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    assert await manager._live_set(decoded, set(), now) == {ids[0]}
+    pause = (manager._restore_at - now).total_seconds()
+    assert 3 <= pause <= 15
+    # Not yet time: nothing new, but a just-activated new proxy goes in at once.
+    new = wg(20010)
+    decoded[new.proxy_id] = new
+    assert await manager._live_set(decoded, {new.proxy_id}, now) == {ids[0], new.proxy_id}
+    later = now + timedelta(seconds=16)
+    assert await manager._live_set(decoded, set(), later) == {ids[0], ids[1], new.proxy_id}
+    final = later + timedelta(seconds=16)
+    assert await manager._live_set(decoded, set(), final) == set(decoded)
+    assert manager._restore_at is None
+    # Deleted proxies leave the live set.
+    del decoded[ids[2]]
+    assert ids[2] not in await manager._live_set(decoded, set(), final)
+
+
+async def test_restore_keeps_what_running_mihomo_already_has():
+    manager = _manager()
+    decoded = {b.proxy_id: b for b in (wg(20000), socks(20001))}
+    manager.runtime = _FakeRuntime(
+        uuid.uuid4(), frozenset(b.outbound_name for b in decoded.values())
+    )
+    # A fresh API next to a Mihomo that kept running: nothing is taken down.
+    assert await manager._live_set(decoded, set(), datetime.now(UTC)) == set(decoded)
+    assert manager._restore_at is None
+    # Mihomo restarts empty: everything is restored again, one by one.
+    manager.runtime = _FakeRuntime(uuid.uuid4())
+    assert len(await manager._live_set(decoded, set(), datetime.now(UTC))) == 1

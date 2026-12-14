@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     create_delay_min_seconds: int = Field(default=5, ge=0)
     create_delay_max_seconds: int = Field(default=30, ge=0)
     reconcile_interval_seconds: int = Field(default=10, ge=2)
+    # After Mihomo (re)starts empty, existing proxies come back one by one, a random number
+    # of seconds apart, instead of every tunnel reconnecting at once.
+    restore_delay_min_seconds: int = Field(default=3, ge=0)
+    restore_delay_max_seconds: int = Field(default=15, ge=0)
 
     @model_validator(mode="after")
     def _check_range(self) -> "Settings":
@@ -50,6 +54,8 @@ class Settings(BaseSettings):
             )
         if self.create_delay_max_seconds < self.create_delay_min_seconds:
             raise ValueError("CREATE_DELAY_MAX_SECONDS must be >= CREATE_DELAY_MIN_SECONDS")
+        if self.restore_delay_max_seconds < self.restore_delay_min_seconds:
+            raise ValueError("RESTORE_DELAY_MAX_SECONDS must be >= RESTORE_DELAY_MIN_SECONDS")
         return self
 
 
