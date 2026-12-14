@@ -29,11 +29,11 @@ from .mihomo.config import (
 )
 from .mihomo.probe import ProbeResult, internet_available, probe
 from .mihomo.runtime import AppliedState, MihomoRuntime, MihomoUnavailable
-from .providers import nordvpn, surfshark
+from .providers import nordlynx, nordvpn, surfshark
 
 log = logging.getLogger(__name__)
 
-PROVIDERS = ("surfshark", "nordvpn")
+PROVIDERS = ("surfshark", "nordvpn", "nordvpn_wg")
 MAX_BATCH = 50
 _PROBE_CONCURRENCY = 8
 _CHECK_TICK_SECONDS = 5  # how often the check loop looks for due re-checks
@@ -41,6 +41,7 @@ _EVENT_RETENTION = timedelta(days=30)
 _FAILURE_HINT = {
     "nordvpn": "Check the NordVPN service credentials (not the account e-mail/password).",
     "surfshark": "Check that the WireGuard key is registered in the Surfshark dashboard.",
+    "nordvpn_wg": "Check that the NordVPN subscription is active and the NordLynx key is current.",
 }
 
 
@@ -122,6 +123,7 @@ class ProxyManager:
         self.runtime = MihomoRuntime(settings.mihomo_run_dir)
         self.catalog = surfshark.SurfsharkCatalog()
         self.nord_catalog = nordvpn.NordCatalog()
+        self.nordlynx_catalog = nordlynx.NordLynxCatalog()
         self._apply_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._applied: AppliedState | None = None
@@ -145,6 +147,7 @@ class ProxyManager:
         profile: str | None = None,
         username: str | None = None,
         password: str | None = None,
+        token: str | None = None,
     ) -> Source:
         try:
             if provider == "surfshark":
@@ -154,9 +157,12 @@ class ProxyManager:
             elif provider == "nordvpn":
                 secret = nordvpn.parse_source(username, password)
                 fingerprint = _fingerprint(str(secret["username"]))
+            elif provider == "nordvpn_wg":
+                secret = await nordlynx.parse_source(token, private_key)
+                fingerprint = nordlynx.public_key(str(secret["private_key"]))[:12]
             else:
                 raise ServiceError("Unknown provider")
-        except (surfshark.SurfsharkError, nordvpn.NordError) as error:
+        except (surfshark.SurfsharkError, nordvpn.NordError, nordlynx.NordLynxError) as error:
             raise ServiceError(str(error)) from None
         source = Source(
             provider=provider,
@@ -181,7 +187,8 @@ class ProxyManager:
     async def countries(
         self, session: AsyncSession, provider: str, source_id: uuid.UUID | None
     ) -> list[Country]:
-        # Units a source can hold one proxy on: Surfshark server IPs, Nord SOCKS5 hosts.
+        # Units a source can hold one proxy on: Surfshark server IPs, Nord SOCKS5 hosts,
+        # NordLynx server IPs.
         units: list[tuple[str, str]]
         physical: set[str] = set()
         if provider == "surfshark":
@@ -190,6 +197,12 @@ class ProxyManager:
             units = [(str(ip), p.country) for p in peers for ip in p.ips or (p.hostname,)]
         elif provider == "nordvpn":
             units = [(s.hostname, s.country) for s in self.nord_catalog.snapshot.servers]
+        elif provider == "nordvpn_wg":
+            try:
+                servers = self.nordlynx_catalog.require().servers
+            except nordlynx.NordLynxError as error:
+                raise ServiceError(str(error), 503) from None
+            units = [(str(s.ip), s.country) for s in servers]
         else:
             raise ServiceError("Unknown provider")
         used: set[str] = set()
@@ -249,6 +262,13 @@ class ProxyManager:
             if source.provider == "surfshark":
                 result = await self._create_surfshark(
                     session, source, secret, existing, country, count, ports
+                )
+            elif source.provider == "nordvpn_wg":
+                used_endpoints = {
+                    p.endpoint or p.server for p in existing if p.source_id in same_credentials
+                }
+                result = self._create_nordlynx(
+                    session, source, secret, used_endpoints, country, count, ports
                 )
             else:
                 result = self._create_nord(
@@ -436,6 +456,79 @@ class ProxyManager:
                 country=server.country,
                 city=server.city,
                 port=port,
+                make_binding=make,
+            )
+            session.add(proxy)
+            result.created.append(proxy.id)
+        missing = count - len(result.created)
+        if missing:
+            reason = (
+                "no free ports left in the pool"
+                if len(ports) < min(count, len(candidates))
+                else "not enough unused NordVPN servers in this country"
+            )
+            result.failed.extend([reason] * missing)
+        return result
+
+    def _create_nordlynx(
+        self,
+        session: AsyncSession,
+        source: Source,
+        secret: dict[str, object],
+        used_endpoints: set[str],
+        country: str,
+        count: int,
+        ports: list[int],
+    ) -> CreateResult:
+        try:
+            snapshot = self.nordlynx_catalog.require()
+        except nordlynx.NordLynxError as error:
+            raise ServiceError(str(error), 503) from None
+        # One tunnel per server per key, least loaded servers first, spread over cities.
+        candidates = sorted(
+            (
+                s
+                for s in snapshot.servers
+                if s.country.casefold() == country.casefold() and str(s.ip) not in used_endpoints
+            ),
+            key=lambda s: (s.load is None, s.load or 0, s.hostname),
+        )
+        by_city: dict[str, list[nordlynx.NordLynxServer]] = {}
+        for server in candidates:
+            by_city.setdefault(server.city, []).append(server)
+        picks: list[nordlynx.NordLynxServer] = []
+        queues = list(by_city.values())
+        while len(picks) < min(count, len(ports)) and any(queues):
+            for queue in queues:
+                if queue and len(picks) < min(count, len(ports)):
+                    picks.append(queue.pop(0))
+        private_key = str(secret["private_key"])
+        result = CreateResult()
+        for server, port in zip(picks, ports, strict=False):
+
+            def make(pid, lport, user, pwd, server=server):  # noqa: ANN001
+                return WireguardBinding(
+                    proxy_id=pid,
+                    listen_port=lport,
+                    username=SecretStr(user),
+                    password=SecretStr(pwd),
+                    endpoint=server.ip,
+                    endpoint_port=nordlynx.PORT,
+                    address=nordlynx.ADDRESS,
+                    dns=nordlynx.DNS,
+                    private_key=SecretStr(private_key),
+                    public_key=SecretStr(server.public_key),
+                    mtu=nordlynx.MTU,
+                    keepalive=nordlynx.KEEPALIVE,
+                )
+
+            proxy = self._new_proxy(
+                source,
+                server=server.hostname,
+                country=server.country,
+                city=server.city,
+                port=port,
+                endpoint=str(server.ip),
                 make_binding=make,
             )
             session.add(proxy)
@@ -681,7 +774,13 @@ class ProxyManager:
         """Point the proxy at another server of the same country; port and login stay."""
         binding = binding_from_dict(self.cipher.decrypt_json(row.binding))
         old_name = _auto_name(source.name, row.server, row.endpoint)
-        if isinstance(binding, WireguardBinding):
+        if row.provider == "nordvpn_wg" and isinstance(binding, WireguardBinding):
+            lynx = self._next_nordlynx(row, taken)
+            if lynx is None:
+                return False
+            update = {"endpoint": lynx.ip, "public_key": SecretStr(lynx.public_key)}
+            server, endpoint, city = lynx.hostname, str(lynx.ip), lynx.city
+        elif isinstance(binding, WireguardBinding):
             target = await self._next_surfshark(row, taken)
             if target is None:
                 return False
@@ -733,6 +832,18 @@ class ProxyManager:
             s
             for s in self.nord_catalog.snapshot.servers
             if s.country.casefold() == row.country.casefold() and s.hostname not in taken
+        ]
+        candidates.sort(key=lambda s: (s.city != row.city, s.load is None, s.load or 0, s.hostname))
+        return candidates[0] if candidates else None
+
+    def _next_nordlynx(self, row: Proxy, taken: set[str]) -> nordlynx.NordLynxServer | None:
+        snapshot = self.nordlynx_catalog.snapshot
+        if snapshot is None:
+            return None
+        candidates = [
+            s
+            for s in snapshot.servers
+            if s.country.casefold() == row.country.casefold() and str(s.ip) not in taken
         ]
         candidates.sort(key=lambda s: (s.city != row.city, s.load is None, s.load or 0, s.hostname))
         return candidates[0] if candidates else None

@@ -1,4 +1,4 @@
-export type Provider = "surfshark" | "nordvpn";
+export type Provider = "surfshark" | "nordvpn" | "nordvpn_wg";
 export type ProxyStatus = "queued" | "pending" | "ready" | "failed";
 
 export type Source = {
@@ -99,6 +99,7 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
 export const PROVIDER_LABEL: Record<Provider, string> = {
   surfshark: "Surfshark",
   nordvpn: "NordVPN",
+  nordvpn_wg: "NordVPN WG",
 };
 
 export function proxyUrl(p: ProxyItem, scheme: "socks5" | "http"): string {

@@ -146,6 +146,7 @@ export function ProxiesView({
           <option value="">Усі провайдери</option>
           <option value="surfshark">Surfshark</option>
           <option value="nordvpn">NordVPN</option>
+          <option value="nordvpn_wg">NordVPN WG</option>
         </Select>
         <Select value={country} onChange={(e) => setCountry(e.target.value)} className="w-40">
           <option value="">Усі країни</option>

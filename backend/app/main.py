@@ -40,7 +40,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 async def lifespan(app: FastAPI):
     manager = ProxyManager(get_settings())
     app.state.manager = manager
-    await asyncio.gather(manager.catalog.load(), manager.nord_catalog.load())
+    await _load_catalogs(manager)
     await manager.backfill_endpoints()
     loop = asyncio.create_task(manager.run_forever())
     catalog_retry = asyncio.create_task(_retry_catalog(manager))
@@ -53,11 +53,21 @@ async def lifespan(app: FastAPI):
                 await task
 
 
+async def _load_catalogs(manager: ProxyManager) -> None:
+    await asyncio.gather(
+        manager.catalog.load(), manager.nord_catalog.load(), manager.nordlynx_catalog.load()
+    )
+
+
 async def _retry_catalog(manager: ProxyManager) -> None:
     while True:
-        loaded = manager.catalog.snapshot is not None and manager.nord_catalog.loaded
+        loaded = (
+            manager.catalog.snapshot is not None
+            and manager.nord_catalog.loaded
+            and manager.nordlynx_catalog.snapshot is not None
+        )
         await asyncio.sleep(3600 if loaded else 60)
-        await asyncio.gather(manager.catalog.load(), manager.nord_catalog.load())
+        await _load_catalogs(manager)
 
 
 app = FastAPI(title="VPN Proxy Manager", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -139,6 +149,7 @@ async def create_source(data: SourceIn, session: Session, manager: Manager) -> S
         profile=data.profile,
         username=data.username,
         password=data.password,
+        token=data.token,
     )
     return SourceOut(
         id=source.id,
@@ -164,9 +175,11 @@ async def countries(
     source_id: uuid.UUID | None = None,
 ) -> CountriesOut:
     rows = await manager.countries(session, provider, source_id)
-    snapshot = (
-        manager.catalog.snapshot if provider == "surfshark" else manager.nord_catalog.snapshot
-    )
+    snapshot = {
+        "surfshark": manager.catalog.snapshot,
+        "nordvpn": manager.nord_catalog.snapshot,
+        "nordvpn_wg": manager.nordlynx_catalog.snapshot,
+    }[provider]
     return CountriesOut(
         provider=provider,
         catalog_date=snapshot.updated_at.isoformat() if snapshot else None,

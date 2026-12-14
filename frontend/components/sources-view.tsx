@@ -145,7 +145,9 @@ function AddSourceDialog({
           <DialogDescription>
             {provider === "surfshark"
               ? "Surfshark → VPN → Manual setup → WireGuard: згенеруйте пару ключів і вставте приватний ключ або завантажений .conf."
-              : "Nord Account → NordVPN → Manual setup: service credentials (не email і пароль акаунта)."}
+              : provider === "nordvpn_wg"
+                ? "Nord Account → NordVPN → Manual setup → Generate new token. Токен одноразово обмінюється на ключ NordLynx і не зберігається."
+                : "Nord Account → NordVPN → Manual setup: service credentials (не email і пароль акаунта)."}
           </DialogDescription>
         </DialogHeader>
         <form id="add-source" onSubmit={submit} className="space-y-3" autoComplete="off">
@@ -162,6 +164,7 @@ function AddSourceDialog({
               >
                 <option value="surfshark">Surfshark (WireGuard)</option>
                 <option value="nordvpn">NordVPN (SOCKS5)</option>
+                <option value="nordvpn_wg">NordVPN (WireGuard / NordLynx)</option>
               </Select>
             </div>
             <div className="space-y-1.5">
@@ -188,6 +191,23 @@ function AddSourceDialog({
                   name="profile"
                   rows={7}
                   placeholder={"[Interface]\nPrivateKey = …\nAddress = 10.14.0.2/16\nDNS = …\n\n[Peer]\nPublicKey = …\nAllowedIPs = 0.0.0.0/0\nEndpoint = xx-xxx.prod.surfshark.com:51820"}
+                />
+              </div>
+            </>
+          ) : provider === "nordvpn_wg" ? (
+            <>
+              <div className="space-y-1.5">
+                <Label htmlFor="src-token">Access token</Label>
+                <Input id="src-token" name="token" type="password" className="font-mono" />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="src-lynx-key">або приватний ключ NordLynx</Label>
+                <Input
+                  id="src-lynx-key"
+                  name="private_key"
+                  type="password"
+                  className="font-mono"
+                  placeholder="base64, 44 символи"
                 />
               </div>
             </>

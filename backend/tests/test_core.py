@@ -22,7 +22,7 @@ from app.mihomo.config import (  # noqa: E402
     binding_to_dict,
     render_config,
 )
-from app.providers import nordvpn, surfshark  # noqa: E402
+from app.providers import nordlynx, nordvpn, surfshark  # noqa: E402
 from app.services import allocate_ports  # noqa: E402
 
 KEY_A = base64.b64encode(bytes(range(1, 33))).decode()
@@ -495,3 +495,131 @@ def test_port_range_is_capped_at_50() -> None:
     assert ok.port_range_end - ok.port_range_start + 1 == 50
     with pytest.raises(ValidationError, match="at most 50"):
         Settings(**base, port_range_start=20000, port_range_end=20050)
+
+
+def _lynx_row(host, ip, key=KEY_B, status="online", tech_status="online", load=5,
+              country="Germany", city="Frankfurt"):
+    return {
+        "hostname": host, "station": ip, "status": status, "load": load,
+        "technologies": [
+            {"identifier": "openvpn_udp", "metadata": [], "pivot": {"status": "online"}},
+            {"identifier": "wireguard_udp", "pivot": {"status": tech_status},
+             "metadata": [{"name": "public_key", "value": key}]},
+        ],
+        "locations": [{"country": {"name": country, "city": {"name": city}}}],
+    }
+
+
+def test_parse_nordlynx_api():
+    raw = json.dumps([
+        _lynx_row("de1.nordvpn.com", "185.1.1.1", load=7),
+        _lynx_row("de2.nordvpn.com", "185.1.1.2", status="offline"),
+        _lynx_row("de3.nordvpn.com", "185.1.1.3", tech_status="offline"),
+        _lynx_row("de4.nordvpn.com", "185.1.1.4", key="not-a-key"),
+        _lynx_row("de5.nordvpn.com", "10.0.0.5"),
+        _lynx_row("de-onion1.nordvpn.com", "185.1.1.6"),
+        _lynx_row("evil.example.com", "185.1.1.7"),
+        _lynx_row("us-ca9.nordvpn.com", "185.1.1.8", country="United States", city="Los Angeles"),
+    ]).encode()
+    snapshot = nordlynx.parse_api(raw, datetime(2026, 12, 14, tzinfo=UTC))
+    assert [(s.hostname, str(s.ip), s.city, s.load) for s in snapshot.servers] == [
+        ("de1.nordvpn.com", "185.1.1.1", "Frankfurt", 7),
+        ("us-ca9.nordvpn.com", "185.1.1.8", "Los Angeles", 5),
+    ]
+    assert snapshot.servers[0].public_key == KEY_B
+    with pytest.raises(ValueError):
+        nordlynx.parse_api(b"[]", datetime.now(UTC))
+    with pytest.raises(nordlynx.NordLynxError):
+        nordlynx.NordLynxCatalog().require()
+
+
+async def test_nordlynx_source_from_key_or_token(monkeypatch):
+    assert await nordlynx.parse_source(None, f" {KEY_A} ") == {"private_key": KEY_A}
+    seen = []
+
+    async def fake_fetch(token):
+        seen.append(token)
+        return KEY_B
+
+    monkeypatch.setattr(nordlynx, "fetch_private_key", fake_fetch)
+    assert await nordlynx.parse_source("a" * 64, None) == {"private_key": KEY_B}
+    assert seen == ["a" * 64]
+    for token, key in ((None, None), ("bad token!", None), (None, "short")):
+        with pytest.raises(nordlynx.NordLynxError):
+            await nordlynx.parse_source(token, key)
+
+
+class _FakeSession:
+    def __init__(self):
+        self.added = []
+
+    def add(self, obj):
+        self.added.append(obj)
+
+
+def _lynx(host, ip, city, load, key=KEY_B):
+    return nordlynx.NordLynxServer(host, IPv4Address(ip), key, "Germany", city, load=load)
+
+
+def test_create_nordlynx_spreads_cities_and_skips_used():
+    from app.db import Source
+
+    manager = _manager()
+    manager.nordlynx_catalog._snapshot = nordlynx.NordLynxSnapshot(
+        datetime.now(UTC),
+        (
+            _lynx("de1.nordvpn.com", "185.1.1.1", "Frankfurt", 1),
+            _lynx("de2.nordvpn.com", "185.1.1.2", "Frankfurt", 2),
+            _lynx("de3.nordvpn.com", "185.1.1.3", "Berlin", 50),
+            _lynx("de4.nordvpn.com", "185.1.1.4", "Frankfurt", 0),
+        ),
+    )
+    source = Source(id=uuid.uuid4(), provider="nordvpn_wg", name="L", secret="", fingerprint="f")
+    session = _FakeSession()
+    result = manager._create_nordlynx(
+        session, source, {"private_key": KEY_A}, {"185.1.1.4"}, "germany", 3, [20000, 20001, 20002]
+    )
+    assert len(result.created) == 3 and not result.failed
+    assert [(p.server, p.endpoint) for p in session.added] == [
+        ("de1.nordvpn.com", "185.1.1.1"),
+        ("de3.nordvpn.com", "185.1.1.3"),
+        ("de2.nordvpn.com", "185.1.1.2"),
+    ]
+    binding = binding_from_dict(manager.cipher.decrypt_json(session.added[0].binding))
+    assert isinstance(binding, WireguardBinding)
+    assert binding.private_key.get_secret_value() == KEY_A
+    assert binding.address == nordlynx.ADDRESS and binding.endpoint_port == 51820
+    more = manager._create_nordlynx(
+        _FakeSession(), source, {"private_key": KEY_A}, {"185.1.1.1", "185.1.1.2", "185.1.1.3",
+                                                       "185.1.1.4"}, "Germany", 1, [20003]
+    )
+    assert more.failed == ["not enough unused NordVPN servers in this country"]
+
+
+async def test_move_nordlynx_prefers_same_city():
+    from app.db import Source
+
+    manager = _manager()
+    manager.nordlynx_catalog._snapshot = nordlynx.NordLynxSnapshot(
+        datetime.now(UTC),
+        (
+            _lynx("de1.nordvpn.com", "185.1.1.1", "Frankfurt", 1),
+            _lynx("de2.nordvpn.com", "185.1.1.2", "Frankfurt", 90, key=KEY_A),
+            _lynx("de3.nordvpn.com", "185.1.1.3", "Berlin", 0),
+        ),
+    )
+    source = Source(id=uuid.uuid4(), provider="nordvpn_wg", name="L", secret="", fingerprint="f")
+    binding = wg(endpoint=IPv4Address("185.1.1.1"), address=nordlynx.ADDRESS, dns=nordlynx.DNS)
+    row = _row(
+        manager, binding, provider="nordvpn_wg", source_id=source.id, server="de1.nordvpn.com",
+        endpoint="185.1.1.1", country="Germany", city="Frankfurt",
+    )
+    assert await manager._move(row, source, {"185.1.1.1"})
+    moved = binding_from_dict(manager.cipher.decrypt_json(row.binding))
+    assert (row.server, row.endpoint) == ("de2.nordvpn.com", "185.1.1.2")
+    assert str(moved.endpoint) == "185.1.1.2"
+    assert moved.public_key.get_secret_value() == KEY_A
+    assert moved.private_key.get_secret_value() == KEY_A
+    assert moved.listen_port == binding.listen_port
+    assert await manager._move(row, source, {"185.1.1.1", "185.1.1.2"})
+    assert (row.server, row.city) == ("de3.nordvpn.com", "Berlin")

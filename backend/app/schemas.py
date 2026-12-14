@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Provider = Literal["surfshark", "nordvpn"]
+Provider = Literal["surfshark", "nordvpn", "nordvpn_wg"]
 
 
 class LoginIn(BaseModel):
@@ -22,12 +22,14 @@ class SourceIn(BaseModel):
 
     provider: Provider
     name: Annotated[str, Field(max_length=120)] = ""
-    # Surfshark
+    # Surfshark, NordVPN WireGuard
     private_key: Annotated[str, Field(max_length=100)] | None = None
     profile: Annotated[str, Field(max_length=8192)] | None = None
     # NordVPN
     username: Annotated[str, Field(max_length=255)] | None = None
     password: Annotated[str, Field(max_length=255)] | None = None
+    # NordVPN WireGuard: access token, exchanged once for the NordLynx private key
+    token: Annotated[str, Field(max_length=256)] | None = None
 
 
 class SourceOut(BaseModel):
